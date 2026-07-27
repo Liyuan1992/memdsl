@@ -1,7 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.9.1 - 2026-07-27
 
+- Additive patch release on the 0.9 line. No parser, schema, compiler,
+  authority, review, query, or MCP contract changes; `memdsl.workspace.v3`
+  explicit Edges remain experimental and opt-in.
+- Added `--json` to `memdsl lint`, `memdsl review list`, `memdsl review show`,
+  and `memdsl review audit` so the diagnostic and review-queue surfaces are
+  scriptable without parsing human text. The new `memdsl.lint.v1`,
+  `memdsl.review.list.v1`, `memdsl.review.show.v1`, and
+  `memdsl.review.audit.v1` envelopes are additive: text output, exit codes,
+  authority, and every Python and MCP schema are unchanged.
+- Added Python 3.13 to the core and MCP CI matrices and to the package
+  classifiers, and froze the supported-version list against the core matrix so
+  classifiers cannot drift from what CI actually tests.
+- Raised the trove classifier to `Development Status :: 4 - Beta`; the 0.8
+  contract line is frozen, documented, and covered by the release gates.
 - Simplified the public repository and distribution membership to software
   contracts, release documentation, and synthetic benchmarks.
 - Replaced research-only build gates with software CFF, release-document,

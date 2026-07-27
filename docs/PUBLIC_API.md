@@ -1,7 +1,9 @@
 # memdsl Public Python API
 
-Release baseline: memdsl `0.9.0`, carrying stable 0.8 contracts plus the
-experimental Edge extension, 2026-07-16.
+Release baseline: memdsl `0.9.1`, carrying stable 0.8 contracts plus the
+experimental Edge extension, 2026-07-27. `0.9.1` is an additive patch on the
+`0.9.0` contract surface; no Python export, schema id, or authority meaning
+changed.
 
 Stable 0.8 contracts include Source authority and review-gated writes,
 `CompiledWorkspace` / `compile_workspace`, the v1 compatibility/authority
@@ -601,6 +603,12 @@ supersede resolver is a correctness/security fix
 to that existing authority promise: code that relied on candidate, retracted,
 archived, ambiguous, duplicate, or wrongly prefixed supersedes hiding a target
 was relying on unintended behavior.
+
+CLI `--json` output is an additive machine-readable rendering of what the text
+output already prints. `memdsl.lint.v1`, `memdsl.review.list.v1`,
+`memdsl.review.show.v1`, and `memdsl.review.audit.v1` are new CLI envelopes;
+they do not change any Python return value, MCP schema, exit code, or the
+authority of the surfaces they describe.
 
 Collection reads continue to preserve duplicate source occurrences for
 diagnosis. A single-declaration explain request no longer resolves a duplicate

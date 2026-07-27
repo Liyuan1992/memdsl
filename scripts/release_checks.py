@@ -350,15 +350,19 @@ def check_release_docs(repo_root: Path) -> None:
         if required not in release_scope:
             failures.append(f"RELEASE_SCOPE_PHASE6.md missing contract text: {required}")
     citation = (repo_root / "CITATION.cff").read_text(encoding="utf-8")
+    # The citation must name the version this tree declares, so a release
+    # cannot ship metadata that cites the previous release.
+    declared_version = _read_declared_version(repo_root / "pyproject.toml")
     for required in (
         "cff-version: 1.2.0",
         "type: software",
-        'version: "0.9.0"',
-        "date-released: 2026-07-16",
+        f'version: "{declared_version}"',
         "license: MIT",
     ):
         if required not in citation:
             failures.append(f"CITATION.cff missing contract text: {required}")
+    if not re.search(r"^date-released: \d{4}-\d{2}-\d{2}$", citation, re.MULTILINE):
+        failures.append("CITATION.cff missing an ISO date-released")
     if "preferred-citation:" in citation:
         failures.append("CITATION.cff must cite the software only")
     if "\ncommit:" in citation:
@@ -366,6 +370,8 @@ def check_release_docs(repo_root: Path) -> None:
             "CITATION.cff must use the release version/tag rather than a self-referential commit"
         )
 
+    # The published 0.9.0 receipt is a historical record; later releases add
+    # their own receipt once their artifacts exist.
     receipt = (repo_root / "docs/releases/0.9.0.md").read_text(encoding="utf-8")
     for required in (
         "47ae79fafc334d24ca8615d8ef77df6be52e1e8a",

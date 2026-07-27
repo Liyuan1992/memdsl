@@ -1,4 +1,4 @@
-"""0.9.0 release metadata and inherited release-gate assertions."""
+"""0.9.1 release metadata and inherited release-gate assertions."""
 
 from pathlib import Path
 import importlib.util
@@ -10,7 +10,9 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = "0.9.0"
+EXPECTED_VERSION = "0.9.1"
+EXPECTED_RELEASE_DATE = "2026-07-27"
+PUBLISHED_RECEIPT_VERSION = "0.9.0"
 EXPECTED_HATCHLING = "1.31.0"
 PY39_HATCHLING = "1.27.0"
 
@@ -21,9 +23,12 @@ def test_release_version_is_consistent_across_runtime_and_project_metadata() -> 
     assert match is not None
     assert match.group(1) == EXPECTED_VERSION
     assert memdsl.__version__ == EXPECTED_VERSION
-    assert f"## {EXPECTED_VERSION} - 2026-07-16" in (
+    assert f"## {EXPECTED_VERSION} - {EXPECTED_RELEASE_DATE}" in (
         ROOT / "CHANGELOG.md"
     ).read_text(encoding="utf-8")
+    citation = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
+    assert f'version: "{EXPECTED_VERSION}"' in citation
+    assert f"date-released: {EXPECTED_RELEASE_DATE}" in citation
 
 
 def test_release_source_bytes_and_build_backend_are_canonical() -> None:
@@ -41,18 +46,19 @@ def test_release_source_bytes_and_build_backend_are_canonical() -> None:
     assert pyproject.count(f'"{py39}"') == 2
     assert pyproject.count(f'"{release}"') == 2
     assert '"/.cff-venv"' in pyproject
-    assert '"/docs/releases/0.9.0.md"' in pyproject
+    assert f'"/docs/releases/{PUBLISHED_RECEIPT_VERSION}.md"' in pyproject
 
 
 def test_ci_covers_core_mcp_security_and_artifact_release_gates() -> None:
     workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(
         encoding="utf-8"
     )
-    assert 'MEMDSL_RELEASE_VERSION: "0.9.0"' in workflow
+    assert f'MEMDSL_RELEASE_VERSION: "{EXPECTED_VERSION}"' in workflow
     assert 'SOURCE_DATE_EPOCH: "1784077269"' in workflow
-    for version in ("3.9", "3.10", "3.11", "3.12"):
+    for version in ("3.9", "3.10", "3.11", "3.12", "3.13"):
         assert f'"{version}"' in workflow
-    assert 'python-version: ["3.10", "3.12"]' in workflow
+    assert 'python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]' in workflow
+    assert 'python-version: ["3.10", "3.13"]' in workflow
     assert workflow.count("fetch-depth: 0") == 3
     assert '.[dev,mcp]' in workflow
     assert "test_phase_three_indexed_query_trace.py" in workflow
@@ -70,6 +76,20 @@ def test_ci_covers_core_mcp_security_and_artifact_release_gates() -> None:
     assert "python -m venv .cff-venv" not in workflow
     assert "release_checks.py artifacts" in workflow
     assert "release_fresh_install.py" in workflow
+
+
+def test_supported_python_classifiers_match_the_core_ci_matrix() -> None:
+    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(
+        encoding="utf-8"
+    )
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    # The first matrix in the workflow is the core interpreter matrix.
+    match = re.search(r"python-version: \[([^\]]+)\]", workflow)
+    assert match is not None
+    versions = re.findall(r'"([^"]+)"', match.group(1))
+    assert versions == ["3.9", "3.10", "3.11", "3.12", "3.13"]
+    for version in versions:
+        assert f'"Programming Language :: Python :: {version}"' in pyproject
 
 
 def test_publish_workflow_runs_complete_gates_before_upload() -> None:

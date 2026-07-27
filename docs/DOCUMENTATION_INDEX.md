@@ -10,6 +10,7 @@ release boundaries, and reproducibility material shipped with memdsl.
 | memdsl `0.6.0` | Historical shipped baseline | tag `v0.6.0`, commit `72274d9d4f065b76bceaf30f529dcbd47b3f3e18` |
 | memdsl `0.8.0` | Frozen stable/public compatibility contract; not separately released | v1/v2 Source, review, compiled-view, navigation, query, and enforcement contracts |
 | memdsl `0.9.0` | Shipped software release | stable 0.8 contracts plus the opt-in workspace-v3 explicit Edge experiment; tag `v0.9.0` |
+| memdsl `0.9.1` | Current software release | additive patch: CLI `--json` for lint and the review queue, Python 3.13 coverage; no contract change; tag `v0.9.1` |
 
 `CITATION.cff` cites the shipped memdsl software. The stable 0.8 compatibility
 line was not released separately.

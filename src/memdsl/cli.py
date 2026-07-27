@@ -60,7 +60,7 @@ from memdsl.query import (
     render_memory_map_text,
 )
 from memdsl.policy import POLICY_FILENAME, PolicyError, ReviewPolicy, load_policy
-from memdsl.review import AuditLogError, ReviewStore, staging_dir_for
+from memdsl.review import AuditLogError, Proposal, ReviewStore, staging_dir_for
 from memdsl.review_reporting import (
     proposal_review_metadata,
     record_post_review,
@@ -86,6 +86,44 @@ DEFAULT_REVIEW_POLICY = {
     "trusted_clients": [],
     "rules": [],
 }
+
+
+_REVIEW_SCHEMAS = {
+    "list": "memdsl.review.list.v1",
+    "show": "memdsl.review.show.v1",
+    "audit": "memdsl.review.audit.v1",
+    "digest": "memdsl.review.digest.v1",
+    "stats": "memdsl.review.stats.v1",
+}
+
+
+def _review_summary(proposal: Proposal, review: dict) -> dict:
+    """Flatten one proposal summary with its latest review metadata."""
+    summary = proposal.summary()
+    summary.update({
+        "route": review.get("route", "legacy_unknown"),
+        "rule": review.get("rule", "legacy_unknown"),
+        "assessment_hash": review.get("assessment_hash", ""),
+        "content_hash": review.get("content_hash", ""),
+        "post_review_verdict": review.get("post_review_verdict", ""),
+        "post_review_reason": review.get("post_review_reason", ""),
+    })
+    return summary
+
+
+def _audit_invalid(args: argparse.Namespace, schema: str, exc: Exception) -> int:
+    """Report a strict audit failure in the format the caller asked for."""
+    if args.json:
+        print(json.dumps({
+            "schema_version": schema,
+            "ok": False,
+            "status": "audit_invalid",
+            "error": "audit_invalid",
+            "details": [str(exc)],
+        }, indent=2, ensure_ascii=False))
+    else:
+        print(f"audit invalid: {exc}", file=sys.stderr)
+    return 1
 
 
 def _atomic_write_json(path: str, payload: object) -> None:
@@ -132,6 +170,7 @@ def main(argv: List[str] = None) -> int:
     p_lint.add_argument("paths", nargs="+", help=".mem files or directories")
     p_lint.add_argument("--strict", action="store_true",
                         help="exit non-zero on warnings too")
+    p_lint.add_argument("--json", action="store_true", help="JSON output")
 
     p_map = sub.add_parser(
         "map", help="compact per-module index of a workspace")
@@ -291,10 +330,12 @@ def main(argv: List[str] = None) -> int:
     _review_common(r_list)
     r_list.add_argument("--status", default="pending",
                         choices=["pending", "approved", "rejected", "all"])
+    r_list.add_argument("--json", action="store_true", help="JSON output")
 
     r_show = rsub.add_parser("show", help="show one proposal with its source")
     _review_common(r_show)
     r_show.add_argument("id", help="proposal id")
+    r_show.add_argument("--json", action="store_true", help="JSON output")
 
     r_approve = rsub.add_parser(
         "approve", help="approve a proposal and merge it into a .mem file")
@@ -343,6 +384,7 @@ def main(argv: List[str] = None) -> int:
     r_audit.add_argument(
         "--verdict", required=True, choices=["confirm", "flag"])
     r_audit.add_argument("--reason", default="", help="human review reason")
+    r_audit.add_argument("--json", action="store_true", help="JSON output")
 
     p_eval = sub.add_parser("eval", help="run reproducible evaluation suites")
     esub = p_eval.add_subparsers(dest="eval_kind", required=True)
@@ -359,10 +401,41 @@ def main(argv: List[str] = None) -> int:
     if args.command == "lint":
         ws = _load(args.paths)
         diags = lint(ws)
-        for d in diags:
-            print(d.render())
         errors = sum(1 for d in diags if d.severity == "error")
         warnings = sum(1 for d in diags if d.severity == "warning")
+        failed = has_errors(diags) or bool(args.strict and warnings)
+        if args.json:
+            payload = {
+                "schema_version": (
+                    "memdsl.lint.explicit-edge.experimental.v1"
+                    if ws.explicit_edges_enabled else "memdsl.lint.v1"),
+                "ok": not failed,
+                "status": (
+                    "errors" if errors
+                    else "strict_warnings" if failed else "ok"),
+                "strict": bool(args.strict),
+                "declarations": len(ws.declarations),
+                "errors": errors,
+                "warnings": warnings,
+                "diagnostics": [
+                    {
+                        "code": d.code,
+                        "severity": d.severity,
+                        "message": d.message,
+                        "file": d.file,
+                        "line": d.line,
+                        "decl_id": d.decl_id,
+                    }
+                    for d in diags
+                ],
+            }
+            if ws.explicit_edges_enabled:
+                payload["explicit_edges"] = len(ws.explicit_edges)
+                payload["edge_events"] = len(ws.edge_events)
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            return 1 if failed else 0
+        for d in diags:
+            print(d.render())
         if ws.explicit_edges_enabled:
             print(
                 f"\n{len(ws.declarations)} declarations, "
@@ -372,9 +445,7 @@ def main(argv: List[str] = None) -> int:
         else:
             print(f"\n{len(ws.declarations)} declarations, "
                   f"{errors} error(s), {warnings} warning(s)")
-        if has_errors(diags) or (args.strict and warnings):
-            return 1
-        return 0
+        return 1 if failed else 0
 
     if args.command == "map":
         ws = _load(args.paths)
@@ -824,8 +895,7 @@ def _review(args: argparse.Namespace) -> int:
         try:
             entries = store.audit_entries(strict=True)
         except AuditLogError as exc:
-            print(f"audit invalid: {exc}", file=sys.stderr)
-            return 1
+            return _audit_invalid(args, _REVIEW_SCHEMAS[args.action], exc)
 
         if args.action == "digest":
             try:
@@ -871,8 +941,23 @@ def _review(args: argparse.Namespace) -> int:
                 reason=args.reason,
             )
         except (AuditLogError, TypeError, ValueError) as exc:
-            print(f"post-review failed: {exc}", file=sys.stderr)
+            if args.json:
+                print(json.dumps({
+                    "schema_version": _REVIEW_SCHEMAS["audit"],
+                    "ok": False,
+                    "status": "post_review_failed",
+                    "error": "post_review_failed",
+                    "details": [str(exc)],
+                }, indent=2, ensure_ascii=False))
+            else:
+                print(f"post-review failed: {exc}", file=sys.stderr)
             return 1
+        if args.json:
+            print(json.dumps({
+                "schema_version": _REVIEW_SCHEMAS["audit"],
+                **result,
+            }, indent=2, ensure_ascii=False))
+            return 0 if result["ok"] else 1
         if not result["ok"]:
             print(f"post-review failed: {result['status']}", file=sys.stderr)
             return 1
@@ -888,9 +973,22 @@ def _review(args: argparse.Namespace) -> int:
         try:
             metadata = proposal_review_metadata(store.audit_entries(strict=True))
         except AuditLogError as exc:
-            print(f"audit invalid: {exc}", file=sys.stderr)
-            return 1
+            return _audit_invalid(args, _REVIEW_SCHEMAS["list"], exc)
         proposals = store.list(status=args.status)
+        if args.json:
+            print(json.dumps({
+                "schema_version": _REVIEW_SCHEMAS["list"],
+                "ok": True,
+                "status": "ok",
+                "filter": args.status,
+                "proposals_dir": store.proposals_dir,
+                "total": len(proposals),
+                "proposals": [
+                    _review_summary(p, metadata.get(p.id, {}))
+                    for p in proposals
+                ],
+            }, indent=2, ensure_ascii=False))
+            return 0
         if not proposals:
             print(f"no {args.status} proposals in {store.proposals_dir}")
             return 0
@@ -913,17 +1011,34 @@ def _review(args: argparse.Namespace) -> int:
     if args.action == "show":
         p = store.get(args.id)
         if p is None:
-            print(f"proposal '{args.id}' not found", file=sys.stderr)
+            if args.json:
+                print(json.dumps({
+                    "schema_version": _REVIEW_SCHEMAS["show"],
+                    "ok": False,
+                    "status": "not_found",
+                    "error": "proposal_not_found",
+                    "details": [args.id],
+                }, indent=2, ensure_ascii=False))
+            else:
+                print(f"proposal '{args.id}' not found", file=sys.stderr)
             return 1
-        for key, value in p.summary().items():
-            if value:
-                print(f"{key}: {value}")
         try:
             review = proposal_review_metadata(
                 store.audit_entries(strict=True)).get(p.id, {})
         except AuditLogError as exc:
-            print(f"audit invalid: {exc}", file=sys.stderr)
-            return 1
+            return _audit_invalid(args, _REVIEW_SCHEMAS["show"], exc)
+        if args.json:
+            print(json.dumps({
+                "schema_version": _REVIEW_SCHEMAS["show"],
+                "ok": True,
+                "status": "ok",
+                "proposal": _review_summary(p, review),
+                "source": p.source,
+            }, indent=2, ensure_ascii=False))
+            return 0
+        for key, value in p.summary().items():
+            if value:
+                print(f"{key}: {value}")
         for key in (
                 "route", "rule", "assessment_hash", "content_hash",
                 "post_review_verdict", "post_review_reason"):

@@ -6,7 +6,7 @@
 
 **Agent memory as source code the agent reads itself.**
 
-### 0.9.0 release line with experimental Edges
+### 0.9 release line with experimental Edges
 
 Version 0.9.0 adds an opt-in `memdsl.workspace.v3` first-class explicit Edge
 experiment. It does not rewrite the frozen 0.8 contract: legacy relations and
@@ -28,9 +28,11 @@ query/search trace, report diagnostics, public rebuildable `CompiledWorkspace`
 opt-in v2 read schemas. Map v1 remains supported throughout the 0.8 line and
 will not be reconsidered for removal before 1.0.
 
-The software release is `0.9.0`, anchored by tag `v0.9.0`. Package-level
-release does not promote the opt-in Edge surface to stable or make automatic
-Edge generation authoritative.
+The software release is `0.9.1`, anchored by tag `v0.9.1`. It is an additive
+patch on the 0.9 line: the CLI gained `--json` on `lint` and on the review
+list/show/audit surfaces, and Python 3.13 joined the tested matrix. Neither
+patch nor package-level release promotes the opt-in Edge surface to stable or
+makes automatic Edge generation authoritative.
 
 The real-world rollout quality of `quarantine`/`strict`, dialect-candidate
 learning, and host-attested principal integration is still experimental and
@@ -325,7 +327,7 @@ The base package supports Python 3.9+:
 pip install memdsl                 # or: pip install -e . from a checkout
 memdsl --version
 memdsl types examples/domains/coding
-memdsl lint examples/domains/coding
+memdsl lint examples/domains/coding --json
 memdsl catalog examples/domains/coding --json
 memdsl map examples/domains/coding
 memdsl query examples/domains/coding -q "force push main"
@@ -338,6 +340,11 @@ memdsl check examples/domains/coding \
 `memdsl types` shows every loaded standard and domain type together with its
 runtime role, required fields, capabilities, schema version, and source. Use
 `--json` when another tool needs to discover the type system.
+
+`memdsl lint --json` reports the same findings as the text output in a
+`memdsl.lint.v1` envelope: every diagnostic with its code, severity, file,
+line, and declaration id, plus counts and a `status` of `ok`, `errors`, or
+`strict_warnings` that matches the exit code.
 
 The custom coding rule behaves exactly like a MUST constraint without any
 Python code knowing the name `coding.project_rule`:
@@ -508,6 +515,11 @@ memdsl review stats memory
 memdsl review audit memory PROPOSAL_ID --verdict confirm
 ```
 
+`review list`, `review show`, and `review audit` accept `--json` alongside the
+existing `policy show`, `digest`, and `stats` JSON output, so a queue dashboard
+or CI job can read the queue without parsing human text. Approve and reject
+stay text-only decisions.
+
 In-process hosts use authoritative paths:
 
 ```python
@@ -627,7 +639,7 @@ Code: [MIT](LICENSE). Specification ([docs/SPEC.md](docs/SPEC.md)): CC-BY-4.0.
 
 ## 中文
 
-### 0.9.0 正式软件版本中的实验 Edge
+### 0.9 正式软件版本中的实验 Edge
 
 0.9.0 新增显式 opt-in 的 `memdsl.workspace.v3` 一等 Edge 实验，不改写已经冻结的
 0.8 合同：legacy relation 与 authority 保持兼容，Edge proposal 永远进入人工
@@ -648,8 +660,10 @@ exact `use`、通用 `dialect_mapping` capability、`ViewContext`/`ResolvedView`
 显式 opt-in 的 v2 read schemas。Map v1 在整个 0.8 line 继续保留，不早于 1.0
 才重新评估删除。
 
-正式软件版本为 `0.9.0`，由 tag `v0.9.0` 锚定。软件版本发布不会把 opt-in Edge
-提升为 stable，也不会让自动 Edge 生成获得 authority。
+正式软件版本为 `0.9.1`，由 tag `v0.9.1` 锚定。这是 0.9 line 上的 additive
+patch：CLI 的 `lint` 与 review list/show/audit 新增 `--json`，Python 3.13 进入
+测试矩阵。无论 patch 还是软件版本发布，都不会把 opt-in Edge 提升为 stable，也
+不会让自动 Edge 生成获得 authority。
 
 `quarantine`/`strict` 的真实 rollout 质量、dialect candidate 学习闭环和宿主证明
 principal 的集成仍是 experimental/opt-in；但 authorization-before-aggregation、
@@ -908,7 +922,7 @@ View，candidate/private/ambiguous dialect 也不会借 quarantine 获得路由�
 pip install memdsl                 # 或在 checkout 中运行 pip install -e .
 memdsl --version
 memdsl types examples/domains/coding
-memdsl lint examples/domains/coding
+memdsl lint examples/domains/coding --json
 memdsl catalog examples/domains/coding --json
 memdsl map examples/domains/coding
 memdsl query examples/domains/coding -q "force push main"
@@ -920,6 +934,10 @@ memdsl check examples/domains/coding \
 
 `memdsl types` 会列出已加载的标准类型和领域类型，以及各自的 runtime role、
 必填字段、capability、schema 版本和来源。需要给其他工具消费时可加 `--json`。
+
+`memdsl lint --json` 输出与文本模式完全相同的诊断，包在 `memdsl.lint.v1`
+信封里：每条诊断的 code、severity、文件、行号、声明 id，加上计数和与退出码
+一致的 `status`（`ok`、`errors` 或 `strict_warnings`）。
 
 上面的自定义类型不需要在 Python 代码里写死 `coding.project_rule`，依然会作为
 MUST 约束出现：
@@ -1077,6 +1095,10 @@ memdsl review digest memory
 memdsl review stats memory
 memdsl review audit memory PROPOSAL_ID --verdict confirm
 ```
+
+`review list`、`review show`、`review audit` 与已有的 `policy show`、`digest`、
+`stats` 一样支持 `--json`，队列面板或 CI 任务不必再解析给人看的文本。approve
+与 reject 仍然只有文本输出，保持决策动作显式。
 
 进程内宿主应传入权威 workspace paths：
 

@@ -1,8 +1,8 @@
 # Memory DSL Specification
 
 Version: stable 0.8 base with `0.9.0` experimental extension
-Status: reference specification for memdsl 0.9.0
-Release date: 2026-07-16
+Status: reference specification for memdsl 0.9.1
+Release date: 2026-07-27
 License: [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/)
 
 The frozen 0.8 contract below remains normative for v1/v2 workspaces.
@@ -780,6 +780,14 @@ of selecting the first file occurrence. MCP `status.v1` and `lint.v1` may add
 report-only View/diagnostic summaries; v1 map/query authority and payloads do
 not change.
 
+`memdsl lint --json` returns `memdsl.lint.v1`, or
+`memdsl.lint.explicit-edge.experimental.v1` with Edge counts when a workspace
+enables experimental Edges. It carries the rendered diagnostics unchanged plus
+declaration, error, and warning counts, the requested `strict` flag, and a
+`status` of `ok`, `errors`, or `strict_warnings` that agrees with the exit
+code. CLI lint reports the declared source; it is not a quarantine-aware read
+surface, so it does not resolve a View like MCP `memory_lint`.
+
 ## 10. Gated writing and review
 
 MCP `memory_propose` accepts exactly one declaration and validates it against
@@ -879,6 +887,15 @@ and flagged writes. `review stats` replays historical routing snapshots
 without consulting the current registry. The `review audit` command with
 `--verdict confirm` or `--verdict flag` appends a human post-review result
 but never edits memory source.
+
+`review list`, `review show`, and `review audit` also accept `--json` and
+return `memdsl.review.list.v1`, `memdsl.review.show.v1`, and
+`memdsl.review.audit.v1`; `digest` and `stats` keep their existing
+`memdsl.review.digest.v1` and `memdsl.review.stats.v1` payloads. The JSON
+envelopes report the same proposals, review metadata, and exit codes as the
+text output, and a strict audit failure becomes `status: audit_invalid`
+instead of a text line on stderr. `approve` and `reject` remain text-only
+decision commands.
 
 ### 10.5 Append-only correction
 

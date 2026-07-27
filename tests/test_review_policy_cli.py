@@ -134,10 +134,25 @@ def test_digest_stats_and_post_review_are_append_only(tmp_path, capsys):
     assert cli_main([
         "review", "audit", str(root), proposal_id,
         "--verdict", "flag", "--reason", "later contradicted",
+        "--json",
     ]) == 0
-    output = capsys.readouterr().out
-    assert "supersedes" in output
+    recorded = json.loads(capsys.readouterr().out)
+    assert recorded["schema_version"] == "memdsl.review.audit.v1"
+    assert recorded["ok"] is True
+    assert recorded["status"] == "post_review_recorded"
+    assert recorded["proposal_id"] == proposal_id
+    assert recorded["verdict"] == "flag"
+    assert recorded["previous_verdict"] == "confirm"
+    assert "supersedes" in recorded["next_action"]
     assert target.read_text(encoding="utf-8") == before
+
+    assert cli_main([
+        "review", "audit", str(root), "missing-id",
+        "--verdict", "confirm", "--json",
+    ]) == 1
+    failed = json.loads(capsys.readouterr().out)
+    assert failed["ok"] is False
+    assert failed["status"] == "not_found"
 
 
 def test_policy_validate_rejects_invalid_config(tmp_path, capsys):

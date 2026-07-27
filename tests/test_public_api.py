@@ -2,7 +2,9 @@ import memdsl
 
 
 def test_v09_experimental_public_contract_preserves_v08_exports():
-    assert memdsl.__version__ == "0.9.0"
+    # The exact release version is asserted in test_release_candidate.py; this
+    # contract only requires that the 0.9 line keeps the 0.8 exports.
+    assert memdsl.__version__.startswith("0.9.")
     assert memdsl.EVIDENCE_PACK_SCHEMA == "memdsl.evidence_pack.v1"
     assert memdsl.Workspace is not None
     assert memdsl.Declaration is not None

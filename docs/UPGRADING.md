@@ -1,4 +1,16 @@
-# Upgrading to memdsl 0.9.0
+# Upgrading to memdsl 0.9.1
+
+## 0.9.0 to 0.9.1
+
+Nothing to migrate. `0.9.1` adds `--json` to `memdsl lint`, `memdsl review
+list`, `memdsl review show`, and `memdsl review audit`, and adds Python 3.13 to
+the tested matrix. Text output, exit codes, Python exports, MCP tools and
+schemas, workspace schema versions, and authority are unchanged, so a 0.9.0
+workspace and host need no edits and can downgrade freely.
+
+Scripts that parse the human-readable text of those four commands keep working;
+new integrations should read the `memdsl.lint.v1`, `memdsl.review.list.v1`,
+`memdsl.review.show.v1`, and `memdsl.review.audit.v1` envelopes instead.
 
 ## Stable 0.8 contracts to the 0.9.0 experimental Edge line
 
