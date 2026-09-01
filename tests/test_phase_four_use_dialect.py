@@ -662,7 +662,9 @@ def test_real_mcp_stdio_serves_dialect_and_scope_denial(tmp_path: Path) -> None:
                 source.read_text(encoding="utf-8"), encoding="utf-8")
 
     def payload(result) -> dict:
-        structured = getattr(result, "structuredContent", None)
+        structured = getattr(
+            result, "structuredContent", getattr(result, "structured_content", None)
+        )
         if isinstance(structured, dict):
             return structured
         for item in getattr(result, "content", []):
@@ -690,7 +692,9 @@ def test_real_mcp_stdio_serves_dialect_and_scope_denial(tmp_path: Path) -> None:
                 result = await session.call_tool(
                     "memory_query", {"query": "the little workshop voyage"})
                 if scopes:
-                    assert result.isError is True
+                    assert getattr(
+                        result, "isError", getattr(result, "is_error", False)
+                    ) is True
                     return
                 query = payload(result)
                 assert [

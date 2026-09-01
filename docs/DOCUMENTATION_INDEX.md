@@ -19,6 +19,7 @@ line was not released separately.
 
 - [Language and runtime specification](SPEC.md)
 - [Python, CLI, and MCP public API](PUBLIC_API.md)
+- [DeepSeek Harness MCP integration](DEEPSEEK_HARNESS.md)
 - [Upgrade, compatibility, and rollback guide](UPGRADING.md)
 - [Review-policy design and security contract](DESIGN_review_policy.md)
 - [Memory Source, CompiledWorkspace, ResolvedView, and bounded projection

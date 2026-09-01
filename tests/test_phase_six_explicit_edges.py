@@ -950,7 +950,9 @@ def test_real_mcp_stdio_reuses_existing_tools_for_explicit_edges(
     root = write_workspace(tmp_path / "stdio", source=NODES + edge_source())
 
     def result_payload(result) -> dict:
-        structured = getattr(result, "structuredContent", None)
+        structured = getattr(
+            result, "structuredContent", getattr(result, "structured_content", None)
+        )
         if isinstance(structured, dict):
             return structured
         for item in getattr(result, "content", []):

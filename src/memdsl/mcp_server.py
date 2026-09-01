@@ -57,7 +57,10 @@ SERVER_INSTRUCTIONS = (
 
 def build_mcp_server(service: Optional[MemdslMCPService] = None, **service_kwargs: Any):
     try:
-        from mcp.server.fastmcp import FastMCP
+        try:
+            from mcp.server.mcpserver import MCPServer as FastMCP
+        except ImportError:
+            from mcp.server.fastmcp import FastMCP
     except ImportError as exc:  # pragma: no cover - exercised without the extra
         raise RuntimeError(
             "MCP Python SDK is not installed. Install the optional extra, "

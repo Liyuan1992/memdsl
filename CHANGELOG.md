@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Add a default-read-only DeepSeek Harness MCP overlay and integration guide.
+- Support both MCP Python SDK 1.x (`FastMCP`) and 2.x (`MCPServer`) imports.
+- Add a focused Harness tool/scope compatibility contract test.
+
 ## 0.9.1 - 2026-07-27
 
 - Additive patch release on the 0.9 line. No parser, schema, compiler,

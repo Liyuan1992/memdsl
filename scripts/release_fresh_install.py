@@ -17,6 +17,7 @@ RELEASE_DOC_FILES = {
     "CITATION.cff",
     "LICENSE",
     "DOCUMENTATION_INDEX.md",
+    "DEEPSEEK_HARNESS.md",
     "DESIGN_memory_source_compiled_view.md",
     "DESIGN_explicit_edges_phase6.md",
     "baselines/PHASE_MINUS_ONE_SCALE_BASELINE.md",
@@ -39,7 +40,9 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 
 
 def payload(result):
-    structured = getattr(result, "structuredContent", None)
+    structured = getattr(
+        result, "structuredContent", getattr(result, "structured_content", None)
+    )
     if isinstance(structured, dict):
         return structured
     for item in getattr(result, "content", []):
@@ -67,7 +70,9 @@ async def session(workspace, scopes="", enforced=False):
                 assert status["schema_version"] == "memdsl.mcp.status.v2"
                 query = await client.call_tool("memory_query", {"query": "broken beacon"})
                 if scopes:
-                    assert query.isError is True
+                    assert getattr(
+                        query, "isError", getattr(query, "is_error", False)
+                    ) is True
                 else:
                     assert payload(query)["status"] == "quarantined"
                 return len(names)
@@ -76,7 +81,9 @@ async def session(workspace, scopes="", enforced=False):
                 "memory_query", {"query": "draft a public blog post about aurora"}
             )
             if scopes:
-                assert query.isError is True
+                assert getattr(
+                    query, "isError", getattr(query, "is_error", False)
+                ) is True
                 return len(names)
             assert payload(query)["evidence_pack"]["must"]
             catalog = payload(await client.call_tool(
@@ -117,7 +124,9 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 
 
 def payload(result):
-    structured = getattr(result, "structuredContent", None)
+    structured = getattr(
+        result, "structuredContent", getattr(result, "structured_content", None)
+    )
     if isinstance(structured, dict):
         return structured
     for item in getattr(result, "content", []):

@@ -1,0 +1,15 @@
+- insert:
+    - id: memory-memdsl
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: memdsl
+        transport: stdio
+        command: memdsl-mcp
+        args:
+          - '--workspace'
+          - 'examples/alex'
+          - '--scopes'
+          - 'read:summary,read:search'
+        env: {}
+        cwd: !!js process.cwd()
+        failOnStartupError: true

@@ -690,7 +690,9 @@ def test_real_mcp_stdio_trace_cursor_resources_and_scope_denial(
     source_path.write_text(TRACE_SOURCE, encoding="utf-8")
 
     def tool_payload(result) -> dict:
-        structured = getattr(result, "structuredContent", None)
+        structured = getattr(
+            result, "structuredContent", getattr(result, "structured_content", None)
+        )
         if isinstance(structured, dict):
             return structured
         for item in getattr(result, "content", []):
@@ -720,8 +722,12 @@ def test_real_mcp_stdio_trace_cursor_resources_and_scope_denial(
                         "memory_query", {"query": "aurora"})
                     denied_trace = await session.call_tool(
                         "memory_trace", {"anchors": ["fact:graph.a"]})
-                    assert denied_query.isError is True
-                    assert denied_trace.isError is True
+                    assert getattr(
+                        denied_query, "isError", getattr(denied_query, "is_error", False)
+                    ) is True
+                    assert getattr(
+                        denied_trace, "isError", getattr(denied_trace, "is_error", False)
+                    ) is True
                     status = await session.read_resource("memdsl://status")
                     assert json.loads(status.contents[0].text)["ok"] is True
                     return

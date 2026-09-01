@@ -74,6 +74,7 @@ REQUIRED_RELEASE_DOC_MEMBER_SUFFIXES = {
     "CITATION.cff",
     "LICENSE",
     "DOCUMENTATION_INDEX.md",
+    "DEEPSEEK_HARNESS.md",
     "DESIGN_memory_source_compiled_view.md",
     "DESIGN_explicit_edges_phase6.md",
     "PUBLIC_API.md",
@@ -94,6 +95,7 @@ FROZEN_BASELINE_HASHES = {
 RELEASE_MARKDOWN_FILES = {
     "README.md",
     "docs/DOCUMENTATION_INDEX.md",
+    "docs/DEEPSEEK_HARNESS.md",
     "docs/DESIGN_memory_source_compiled_view.md",
     "docs/DESIGN_explicit_edges_phase6.md",
     "docs/PUBLIC_API.md",

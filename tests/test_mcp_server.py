@@ -44,6 +44,10 @@ boundary schedule.no_meetings_before_10 {
 """
 
 
+def _input_schema(tool):
+    return getattr(tool, "inputSchema", getattr(tool, "input_schema", {}))
+
+
 @pytest.fixture
 def workspace_dir(tmp_path):
     path = tmp_path / "memory"
@@ -67,7 +71,7 @@ def test_tools_registered(server):
 def test_memory_propose_tool_does_not_accept_attestation_fields(server):
     tools = asyncio.run(server.list_tools())
     tool = next(item for item in tools if item.name == "memory_propose")
-    properties = tool.inputSchema.get("properties", {})
+    properties = _input_schema(tool).get("properties", {})
     assert set(properties) == {"source", "reason"}
     assert not ({"client", "trusted", "verified", "verifier", "scopes"}
                 & set(properties))
@@ -86,7 +90,7 @@ def test_resources_registered(server):
 def test_catalog_tool_schema_and_prompt_recommend_bounded_navigation(server):
     tools = asyncio.run(server.list_tools())
     catalog = next(item for item in tools if item.name == "memory_catalog")
-    properties = catalog.inputSchema.get("properties", {})
+    properties = _input_schema(catalog).get("properties", {})
     assert {
         "module", "types", "subject", "statuses", "limit", "max_bytes",
         "cursor", "order", "representation",
@@ -98,7 +102,7 @@ def test_catalog_tool_schema_and_prompt_recommend_bounded_navigation(server):
 def test_trace_tool_schema_and_call_are_bounded_and_explicit(server):
     tools = asyncio.run(server.list_tools())
     trace = next(item for item in tools if item.name == "memory_trace")
-    properties = trace.inputSchema.get("properties", {})
+    properties = _input_schema(trace).get("properties", {})
     assert {
         "anchors", "direction", "relations", "max_depth", "max_nodes",
         "max_edges", "max_bytes", "cursor", "include_provisional",

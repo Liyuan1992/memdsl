@@ -123,6 +123,14 @@ retry signal, use `memory_trace` only for bounded explicit-relation navigation,
 and preflight consequential drafts against MUST constraints with
 `memory_check`. Legacy `memory_map` remains registered for compatible clients.
 
+### DeepSeek Harness
+
+DeepSeek Harness can mount the same stdio MCP server through its official MCP
+client. The recommended overlay grants only `read:summary,read:search`, so the
+model can catalog, query, trace, explain, and check approved source memory but
+cannot create proposals. See the tested overlay and verification steps in
+[the DeepSeek Harness integration guide](docs/DEEPSEEK_HARNESS.md).
+
 ### Governed, typed memory
 
 The second pillar: memory you can review like code, **without forcing one

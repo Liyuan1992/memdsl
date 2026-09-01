@@ -964,7 +964,9 @@ fact safe.item {
 ''', encoding="utf-8")
 
     def payload(result) -> dict:
-        structured = getattr(result, "structuredContent", None)
+        structured = getattr(
+            result, "structuredContent", getattr(result, "structured_content", None)
+        )
         if isinstance(structured, dict):
             return structured
         for item in getattr(result, "content", []):
@@ -991,7 +993,9 @@ fact safe.item {
                 result = await session.call_tool(
                     "memory_query", {"query": "broken"})
                 if scopes:
-                    assert result.isError is True
+                    assert getattr(
+                        result, "isError", getattr(result, "is_error", False)
+                    ) is True
                     return
                 assert payload(result)["status"] == "quarantined"
                 listed = payload(await session.call_tool("memory_list", {}))

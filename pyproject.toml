@@ -48,6 +48,7 @@ packages = ["src/memdsl"]
 "CITATION.cff" = "share/doc/memdsl/CITATION.cff"
 "LICENSE" = "share/doc/memdsl/LICENSE"
 "docs/DOCUMENTATION_INDEX.md" = "share/doc/memdsl/DOCUMENTATION_INDEX.md"
+"docs/DEEPSEEK_HARNESS.md" = "share/doc/memdsl/DEEPSEEK_HARNESS.md"
 "docs/DESIGN_memory_source_compiled_view.md" = "share/doc/memdsl/DESIGN_memory_source_compiled_view.md"
 "docs/DESIGN_explicit_edges_phase6.md" = "share/doc/memdsl/DESIGN_explicit_edges_phase6.md"
 "docs/PUBLIC_API.md" = "share/doc/memdsl/PUBLIC_API.md"
@@ -57,6 +58,7 @@ packages = ["src/memdsl"]
 "docs/baselines/PHASE_MINUS_ONE_SCALE_BASELINE.md" = "share/doc/memdsl/baselines/PHASE_MINUS_ONE_SCALE_BASELINE.md"
 "docs/baselines/phase_minus_one_0.6.0.json" = "share/doc/memdsl/baselines/phase_minus_one_0.6.0.json"
 "benchmarks/phase_minus_one_baseline.py" = "share/doc/memdsl/benchmarks/phase_minus_one_baseline.py"
+"examples/deepseek-harness/memdsl.cordis.yml" = "share/doc/memdsl/examples/deepseek-harness/memdsl.cordis.yml"
 
 [tool.hatch.build.targets.sdist]
 exclude = [
