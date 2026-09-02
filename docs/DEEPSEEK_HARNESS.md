@@ -8,7 +8,7 @@ server-qualified namespace.
 ## Install
 
 ```powershell
-python -m pip install "memdsl[mcp]"
+python -m pip install "memdsl[mcp]==0.9.1"
 ```
 
 memdsl supports the MCP Python SDK 1.x and 2.x server class names. The core
@@ -83,3 +83,16 @@ Then start Harness with the overlay and confirm its tool list contains
 `mcp__memdsl__memory_catalog` and `mcp__memdsl__memory_query`. Query the
 fictional workspace and confirm `memory_propose` is denied under the default
 overlay scopes.
+
+The repository also ships a path-safe, fictional stdio demonstration:
+
+```powershell
+python .\examples\deepseek-harness\demo.py
+```
+
+It queries `examples/alex`, reports the MUST constraints selected for a public
+blog task, and proves that `memory_propose` is denied without
+`write:candidate`. To re-render the 34.5-second GIF, install Pillow and run
+`python .\examples\deepseek-harness\render_demo_gif.py`.
+
+![memdsl DeepSeek Harness demo](assets/deepseek-harness-demo.gif)

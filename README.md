@@ -131,6 +131,8 @@ model can catalog, query, trace, explain, and check approved source memory but
 cannot create proposals. See the tested overlay and verification steps in
 [the DeepSeek Harness integration guide](docs/DEEPSEEK_HARNESS.md).
 
+![memdsl DeepSeek Harness demo](docs/assets/deepseek-harness-demo.gif)
+
 ### Governed, typed memory
 
 The second pillar: memory you can review like code, **without forcing one
