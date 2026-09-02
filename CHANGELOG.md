@@ -2,15 +2,14 @@
 
 ## Unreleased
 
-- Add a default-read-only DeepSeek Harness MCP overlay and integration guide.
-- Support both MCP Python SDK 1.x (`FastMCP`) and 2.x (`MCPServer`) imports.
-- Add a focused Harness tool/scope compatibility contract test.
-
-## 0.9.1 - 2026-07-27
+## 0.9.1 - 2026-09-02
 
 - Additive patch release on the 0.9 line. No parser, schema, compiler,
   authority, review, query, or MCP contract changes; `memdsl.workspace.v3`
   explicit Edges remain experimental and opt-in.
+- Add a default-read-only DeepSeek Harness MCP overlay and integration guide.
+- Support both MCP Python SDK 1.x (`FastMCP`) and 2.x (`MCPServer`) imports.
+- Add a focused Harness tool/scope compatibility contract test.
 - Added `--json` to `memdsl lint`, `memdsl review list`, `memdsl review show`,
   and `memdsl review audit` so the diagnostic and review-queue surfaces are
   scriptable without parsing human text. The new `memdsl.lint.v1`,
