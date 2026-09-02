@@ -92,7 +92,7 @@ python .\examples\deepseek-harness\demo.py
 
 It queries `examples/alex`, reports the MUST constraints selected for a public
 blog task, and proves that `memory_propose` is denied without
-`write:candidate`. To re-render the 34.5-second GIF, install Pillow and run
+`write:candidate`. To re-render the 12.6-second GIF, install Pillow and run
 `python .\examples\deepseek-harness\render_demo_gif.py`.
 
 ![memdsl DeepSeek Harness demo](assets/deepseek-harness-demo.gif)

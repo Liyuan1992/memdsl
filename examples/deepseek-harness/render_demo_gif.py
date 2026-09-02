@@ -26,7 +26,7 @@ SCENES = [
             "Official Harness MCP bridge / stdio",
             "Fictional Alex workspace - safe to publish",
         ],
-        3500,
+        1400,
         BLUE,
     ),
     (
@@ -37,7 +37,7 @@ SCENES = [
             "$ dsh --version",
             "0.1.1-rc.2",
         ],
-        5000,
+        2000,
         GREEN,
     ),
     (
@@ -50,7 +50,7 @@ SCENES = [
             "  command: memdsl-mcp",
             "  scopes: read:summary,read:search",
         ],
-        6500,
+        2200,
         BLUE,
     ),
     (
@@ -62,7 +62,7 @@ SCENES = [
             "MUST: boundary:privacy.no_family_in_public",
             "MUST: boundary:schedule.no_meetings_before_10",
         ],
-        7500,
+        2600,
         GREEN,
     ),
     (
@@ -73,7 +73,7 @@ SCENES = [
             "missing: write:candidate",
             "A visible tool is not an authorization grant.",
         ],
-        6500,
+        2200,
         ORANGE,
     ),
     (
@@ -84,7 +84,7 @@ SCENES = [
             "Human approval remains explicit.",
             "github.com/Liyuan1992/memdsl",
         ],
-        5500,
+        2200,
         ORANGE,
     ),
 ]
