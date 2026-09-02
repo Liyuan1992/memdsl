@@ -1,9 +1,9 @@
 # memdsl Public Python API
 
-Release baseline: memdsl `0.9.1`, carrying stable 0.8 contracts plus the
-experimental Edge extension, 2026-09-02. `0.9.1` is an additive patch on the
-`0.9.0` contract surface; no Python export, schema id, or authority meaning
-changed.
+Release baseline: memdsl `0.9.2`, carrying stable 0.8 contracts plus the
+experimental Edge extension, 2026-09-03. `0.9.2` adds distribution metadata
+and an MCPB installer on the `0.9.1` contract surface; no Python export,
+schema id, or authority meaning changed.
 
 Stable 0.8 contracts include Source authority and review-gated writes,
 `CompiledWorkspace` / `compile_workspace`, the v1 compatibility/authority

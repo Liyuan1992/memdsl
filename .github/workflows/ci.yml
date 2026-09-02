@@ -5,7 +5,7 @@ on:
   pull_request:
 
 env:
-  MEMDSL_RELEASE_VERSION: "0.9.1"
+  MEMDSL_RELEASE_VERSION: "0.9.2"
   SOURCE_DATE_EPOCH: "1784077269"
 
 jobs:

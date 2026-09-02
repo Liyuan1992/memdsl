@@ -2,9 +2,9 @@
 
 Status: memdsl `0.9.0` software release scope. Tag `v0.9.0` anchors the package
 version without promoting the opt-in Edge surface beyond experimental. The
-`0.9.1` patch release inherits this scope unchanged: additive CLI JSON
-envelopes and Python 3.13 coverage move nothing between the classifications
-below.
+`0.9.1` and `0.9.2` patch releases inherit this scope unchanged: additive CLI
+JSON envelopes, Python 3.13 coverage, Registry metadata, and MCPB packaging move
+nothing between the classifications below.
 
 This record freezes the product boundary after the stable 0.8 integration,
 the experimental explicit-Edge implementation, and the anonymous human-review

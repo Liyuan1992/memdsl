@@ -1,8 +1,8 @@
 # Memory DSL Specification
 
 Version: stable 0.8 base with `0.9.0` experimental extension
-Status: reference specification for memdsl 0.9.1
-Release date: 2026-09-02
+Status: reference specification for memdsl 0.9.2
+Release date: 2026-09-03
 License: [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/)
 
 The frozen 0.8 contract below remains normative for v1/v2 workspaces.

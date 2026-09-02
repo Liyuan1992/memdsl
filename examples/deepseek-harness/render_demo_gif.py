@@ -32,8 +32,8 @@ SCENES = [
     (
         "Install the public release",
         [
-            "$ pip install \"memdsl[mcp]==0.9.1\"",
-            "Successfully installed memdsl-0.9.1",
+            "$ pip install \"memdsl[mcp]==0.9.2\"",
+            "Successfully installed memdsl-0.9.2",
             "$ dsh --version",
             "0.1.1-rc.2",
         ],

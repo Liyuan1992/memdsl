@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.9.2 - 2026-09-03
+
+- Add an official MCP Registry descriptor and a cross-platform UV-based MCPB
+  bundle for installing the default-read-only `memdsl-mcp` server.
+- Keep every parser, schema, review, query, authority, and MCP tool contract
+  unchanged from 0.9.1; explicit Edges remain experimental and opt-in.
+
 ## 0.9.1 - 2026-09-02
 
 - Additive patch release on the 0.9 line. No parser, schema, compiler,

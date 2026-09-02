@@ -1,0 +1,63 @@
+{
+  "manifest_version": "0.4",
+  "name": "memdsl",
+  "display_name": "memdsl",
+  "version": "0.9.2",
+  "description": "Review-gated, declarative long-term memory for AI agents.",
+  "long_description": "memdsl keeps durable agent memory as readable source declarations. The MCP server exposes bounded catalog, query, trace, explanation, and lint surfaces while this bundle starts with read-only scopes.",
+  "author": {
+    "name": "Liyuan",
+    "url": "https://github.com/Liyuan1992"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Liyuan1992/memdsl.git"
+  },
+  "homepage": "https://github.com/Liyuan1992/memdsl",
+  "documentation": "https://github.com/Liyuan1992/memdsl#readme",
+  "support": "https://github.com/Liyuan1992/memdsl/issues",
+  "server": {
+    "type": "uv",
+    "entry_point": "src/server.py",
+    "mcp_config": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "${__dirname}",
+        "src/server.py",
+        "--workspace",
+        "${user_config.workspace_directory}",
+        "--scopes",
+        "read:summary,read:search"
+      ]
+    }
+  },
+  "tools": [
+    {"name": "memory_catalog", "description": "Browse a bounded memory catalog."},
+    {"name": "memory_map", "description": "Read the compatible memory map."},
+    {"name": "memory_query", "description": "Query approved memory declarations."},
+    {"name": "memory_trace", "description": "Trace explicit memory relations."},
+    {"name": "memory_check", "description": "Check memory constraints."},
+    {"name": "memory_types", "description": "List registered memory types."},
+    {"name": "memory_explain", "description": "Explain one memory declaration."},
+    {"name": "memory_list", "description": "List memory declarations."},
+    {"name": "memory_lint", "description": "Read source diagnostics."},
+    {"name": "memory_propose", "description": "Proposal surface; disabled by this bundle's read-only scopes."},
+    {"name": "memory_review_list", "description": "Review queue surface; disabled by this bundle's read-only scopes."}
+  ],
+  "keywords": ["agent", "memory", "mcp", "review", "local-first"],
+  "license": "MIT",
+  "user_config": {
+    "workspace_directory": {
+      "type": "directory",
+      "title": "Memory workspace",
+      "description": "Choose the directory containing your memdsl.json and .mem files.",
+      "required": true
+    }
+  },
+  "compatibility": {
+    "platforms": ["darwin", "win32", "linux"],
+    "runtimes": {"python": ">=3.10.0 <4"}
+  }
+}

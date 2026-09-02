@@ -1,5 +1,7 @@
 # memdsl
 
+<!-- mcp-name: io.github.Liyuan1992/memdsl -->
+
 [English](#english) | [中文](#中文)
 
 ## English
@@ -28,11 +30,12 @@ query/search trace, report diagnostics, public rebuildable `CompiledWorkspace`
 opt-in v2 read schemas. Map v1 remains supported throughout the 0.8 line and
 will not be reconsidered for removal before 1.0.
 
-The software release is `0.9.1`, anchored by tag `v0.9.1`. It is an additive
-patch on the 0.9 line: the CLI gained `--json` on `lint` and on the review
-list/show/audit surfaces, and Python 3.13 joined the tested matrix. Neither
-patch nor package-level release promotes the opt-in Edge surface to stable or
-makes automatic Edge generation authoritative.
+The software release is `0.9.2`, anchored by tag `v0.9.2`. It adds official
+MCP Registry metadata and a UV-based MCPB installer for the default-read-only
+`memdsl-mcp` server. Parser, schema, review, query, authority, and MCP tool
+contracts are unchanged from 0.9.1. Neither patch nor package-level release
+promotes the opt-in Edge surface to stable or makes automatic Edge generation
+authoritative.
 
 The real-world rollout quality of `quarantine`/`strict`, dialect-candidate
 learning, and host-attested principal integration is still experimental and
@@ -670,10 +673,10 @@ exact `use`、通用 `dialect_mapping` capability、`ViewContext`/`ResolvedView`
 显式 opt-in 的 v2 read schemas。Map v1 在整个 0.8 line 继续保留，不早于 1.0
 才重新评估删除。
 
-正式软件版本为 `0.9.1`，由 tag `v0.9.1` 锚定。这是 0.9 line 上的 additive
-patch：CLI 的 `lint` 与 review list/show/audit 新增 `--json`，Python 3.13 进入
-测试矩阵。无论 patch 还是软件版本发布，都不会把 opt-in Edge 提升为 stable，也
-不会让自动 Edge 生成获得 authority。
+正式软件版本为 `0.9.2`，由 tag `v0.9.2` 锚定。它增加官方 MCP Registry 元数据
+和用于安装默认只读 `memdsl-mcp` 服务的 UV MCPB 包；parser、schema、review、
+query、authority 与 MCP tool 合同均与 0.9.1 相同。无论 patch 还是软件版本发布，
+都不会把 opt-in Edge 提升为 stable，也不会让自动 Edge 生成获得 authority。
 
 `quarantine`/`strict` 的真实 rollout 质量、dialect candidate 学习闭环和宿主证明
 principal 的集成仍是 experimental/opt-in；但 authorization-before-aggregation、

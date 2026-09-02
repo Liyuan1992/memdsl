@@ -1,4 +1,10 @@
-# Upgrading to memdsl 0.9.1
+# Upgrading to memdsl 0.9.2
+
+## 0.9.1 to 0.9.2
+
+Nothing to migrate. `0.9.2` adds distribution metadata and a UV-based MCPB
+bundle for the default-read-only MCP server. Runtime behavior, workspace
+schemas, Python exports, MCP tools, review state, and authority are unchanged.
 
 ## 0.9.0 to 0.9.1
 

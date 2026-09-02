@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Liyuan1992/memdsl",
+  "title": "memdsl",
+  "description": "Review-gated declarative long-term memory with bounded read-only MCP access.",
+  "repository": {
+    "url": "https://github.com/Liyuan1992/memdsl",
+    "source": "github",
+    "id": "1289127532"
+  },
+  "version": "0.9.2",
+  "websiteUrl": "https://github.com/Liyuan1992/memdsl",
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/Liyuan1992/memdsl/releases/download/v0.9.2/memdsl-0.9.2.mcpb",
+      "version": "0.9.2",
+      "fileSha256": "244f04d530917ff3fee35e419bf49f9b88d8395ddacfd24b1fdcda365298dd67",
+      "transport": {"type": "stdio"}
+    }
+  ]
+}

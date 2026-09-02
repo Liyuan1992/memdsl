@@ -1,7 +1,8 @@
-"""0.9.1 release metadata and inherited release-gate assertions."""
+"""0.9.2 release metadata and inherited release-gate assertions."""
 
 from pathlib import Path
 import importlib.util
+import json
 import re
 import subprocess
 
@@ -10,11 +11,30 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = "0.9.1"
-EXPECTED_RELEASE_DATE = "2026-09-02"
+EXPECTED_VERSION = "0.9.2"
+EXPECTED_RELEASE_DATE = "2026-09-03"
 PUBLISHED_RECEIPT_VERSION = "0.9.0"
 EXPECTED_HATCHLING = "1.31.0"
 PY39_HATCHLING = "1.27.0"
+
+
+def test_registry_and_mcpb_metadata_are_consistent_and_read_only() -> None:
+    registry = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
+    manifest = json.loads(
+        (ROOT / "mcpb" / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert registry["name"] == "io.github.Liyuan1992/memdsl"
+    assert registry["version"] == EXPECTED_VERSION
+    assert manifest["version"] == EXPECTED_VERSION
+    package = registry["packages"][0]
+    assert package["registryType"] == "mcpb"
+    assert package["version"] == EXPECTED_VERSION
+    assert re.fullmatch(r"[0-9a-f]{64}", package["fileSha256"])
+    args = manifest["server"]["mcp_config"]["args"]
+    scopes = args[args.index("--scopes") + 1].split(",")
+    assert scopes == ["read:summary", "read:search"]
+    assert all(not scope.startswith("write:") for scope in scopes)
+    assert (ROOT / "mcpb" / "src" / "server.py").is_file()
 
 
 def test_release_version_is_consistent_across_runtime_and_project_metadata() -> None:
