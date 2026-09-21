@@ -1,0 +1,26 @@
+docs/lexical-cjk.md
+  s_136284741d017e::t_2dec9008672151 1-24
+tests/test_lexical_cjk.py
+  s_136284741d017e::t_3a6d56bc0faeb4 1-26
+  s_136284741d017e::t_0b8050a47b5732 27
+src/memdsl/compiler.py
+  s_136284741d017e::t_425c68f95e9072 19,1647
+src/memdsl/lexical.py
+  s_136284741d017e::t_425c68f95e9072 9-10,26-34
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a5fe8880f88a45fbfd3d898591077e2535c76044",
+  "prompts": {},
+  "sessions": {
+    "s_136284741d017e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a0c3ff-9f0d-7e43-a30e-f27a7526b998",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "liyuan199289 <liyuan199289@gmail.com>"
+    }
+  }
+}
