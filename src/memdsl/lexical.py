@@ -6,7 +6,8 @@ import re
 from typing import List
 
 
-QUERY_WORD_RE = re.compile(r"[a-z0-9_]+")
+LEXICAL_CONTRACT_VERSION = "memdsl.lexical.cjk-bigram.v1"
+QUERY_WORD_RE = re.compile(r"[a-z0-9_]+|[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003134f]+")
 
 QUERY_STOPWORDS = frozenset({
     "the", "a", "an", "is", "are", "was", "were", "be", "been", "of",
@@ -22,7 +23,12 @@ QUERY_STOPWORDS = frozenset({
 
 def query_terms(text: str) -> List[str]:
     """Return normalized non-stopword terms while preserving input order."""
-    return [
-        term for term in QUERY_WORD_RE.findall(str(text or "").lower())
-        if term not in QUERY_STOPWORDS
-    ]
+    terms = []
+    for term in QUERY_WORD_RE.findall(str(text or "").lower()):
+        if term in QUERY_STOPWORDS:
+            continue
+        if term.isascii() or len(term) == 1:
+            terms.append(term)
+        else:
+            terms.extend(term[i:i + 2] for i in range(len(term) - 1))
+    return terms

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
-from memdsl.lexical import query_terms
+from memdsl.lexical import LEXICAL_CONTRACT_VERSION, query_terms
 from memdsl.model import (
     EDGE_LIFECYCLE_ACTIONS,
     Declaration,
@@ -1644,6 +1644,7 @@ def _compiled_fingerprint(workspace: Workspace, paths: Sequence[str]) -> str:
             "compiler_contract": compiler_contract,
             "workspace": _in_memory_workspace_payload(workspace),
         }
+    payload["lexical_contract"] = LEXICAL_CONTRACT_VERSION
     return _digest_json(payload)
 
 
