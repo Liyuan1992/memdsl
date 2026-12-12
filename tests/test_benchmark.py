@@ -37,6 +37,17 @@ def test_cli_eval_compliance_json(capsys):
     assert payload["status"] == "passed"
 
 
+def test_bilingual_applicability_and_verdict_labels():
+    demo = ROOT / "examples" / "bilingual-check"
+    report = run_compliance_benchmark(
+        Workspace.load([str(demo)]), load_cases(str(demo / "cases.jsonl")))
+    rows = report["modes"]["compliance_gate"]["cases"]
+    assert len(rows) == 40
+    for row in rows:
+        assert row["passed"], row["id"]
+        assert set(row["expected_must"]) == set(row["applicable_must"]), row["id"]
+
+
 def test_case_loader_rejects_bad_input(tmp_path):
     path = tmp_path / "bad.jsonl"
     path.write_text('{"id":"x"}\n', encoding="utf-8")

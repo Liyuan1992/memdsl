@@ -45,6 +45,7 @@ mcp = ["mcp>=1.2; python_version >= '3.10'"]
 packages = ["src/memdsl"]
 
 [tool.hatch.build.targets.wheel.shared-data]
+"examples/semantic-check/host_worlds.py" = "share/doc/memdsl/examples/semantic-check/host_worlds.py"
 "CITATION.cff" = "share/doc/memdsl/CITATION.cff"
 "LICENSE" = "share/doc/memdsl/LICENSE"
 "docs/DOCUMENTATION_INDEX.md" = "share/doc/memdsl/DOCUMENTATION_INDEX.md"
@@ -61,8 +62,29 @@ packages = ["src/memdsl"]
 "examples/deepseek-harness/memdsl.cordis.yml" = "share/doc/memdsl/examples/deepseek-harness/memdsl.cordis.yml"
 
 [tool.hatch.build.targets.sdist]
+# Ship only maintained source inputs. Local runtime data must stay excluded
+# even when building outside Git or when a user's ignore rules differ.
+only-include = [
+    "src/memdsl",
+    "tests",
+    "examples",
+    "docs",
+    "benchmarks",
+    "scripts",
+    "mcpb",
+    ".github",
+    ".gitattributes",
+    ".gitignore",
+    "README.md",
+    "LICENSE",
+    "pyproject.toml",
+    "CITATION.cff",
+    "CHANGELOG.md",
+    "server.json",
+]
 exclude = [
     "/.cff-venv",
     "/AGENTS.md",
+    "/docs/local",
     "/docs/releases/0.9.0.md",
 ]

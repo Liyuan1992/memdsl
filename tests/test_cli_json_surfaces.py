@@ -51,6 +51,59 @@ def _workspace(tmp_path, body):
     return root
 
 
+def test_candidates_cli_offers_scored_ids_without_changing_the_rule_contract(tmp_path, capsys):
+    root = _workspace(tmp_path, FACT)
+    cmd = ["candidates", str(root), "--project", "timezone"]
+    assert cli_main(cmd + ["-q", "timezone", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["schema_version"] == "memdsl.candidates.v1" and result["view_id"]
+    assert [r["id"] for r in result["candidates"]] == ["fact:home.timezone"]
+    assert all(set(row) == {"id", "score"} for row in result["candidates"])
+    assert cli_main(cmd + ["-q", "timezone", "--runtime-role", "guidance", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["candidates"] == []
+    assert cli_main(cmd + ["-q", "timezone", "--candidate-id", "fact:missing", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["candidates"] == []
+    assert cli_main(cmd + ["-q", "timezone", "--candidate-id", "fact:missing",
+                           "--candidate-id", "fact:home.timezone", "--json"]) == 0
+    assert [hit["id"] for hit in json.loads(capsys.readouterr().out)["candidates"]] == ["fact:home.timezone"]
+    assert cli_main(cmd + ["-q", "8", "--ranking", "bm25", "--json"]) == 0
+    assert [row["id"] for row in json.loads(capsys.readouterr().out)["candidates"]] == ["fact:home.timezone"]
+    assert cli_main(cmd + ["-q", "timezone", "--limit", "0", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["candidates"] == []
+    assert cli_main(cmd + ["-q", "timezone", "--limit", "-1", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "invalid"
+    assert cli_main(cmd + ["-q", "vermilion"]) == 0
+    assert capsys.readouterr().out.strip() == "No matching candidates."
+
+
+def test_check_can_take_structured_task_context_without_changing_the_default(tmp_path, capsys):
+    root = _workspace(tmp_path, '''
+        boundary docket {
+            rule: "Each docket needs a stanza." scope: fictional
+            guard { require_any: ["STANZA"] }
+            evidence { source: fixture quote: "Label every docket." }
+        }''')
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text(json.dumps({
+        "schema_version": "memdsl.intent_catalog.example.v1", "intents": [{
+            "id": "draft_note", "domain": "library", "action": "draft", "object": "form",
+            "rule_ids": ["boundary:docket"],
+        }],
+    }), encoding="utf-8")
+    context = tmp_path / "context.json"
+    context.write_text('{"domain":"library","action":"draft","object":"form"}', encoding="utf-8")
+    args = ["check", str(root), "-t", "Proceed.", "-c", "Ready.", "--json"]
+    assert cli_main(args) == 0
+    assert json.loads(capsys.readouterr().out)["verdict"] == "allow"
+    assert cli_main(args + ["--intent-catalog", str(catalog), "--intent-context", str(context)]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["selected_ids"] == ["boundary:docket"]
+    assert result["verdict"] == "block"
+    context.write_text('{"confirmed_rule_ids":[]}', encoding="utf-8")
+    assert cli_main(args + ["--intent-catalog", str(catalog), "--intent-context", str(context)]) == 2
+    assert "context must be" in capsys.readouterr().err
+
+
 def test_lint_json_reports_a_clean_workspace(tmp_path, capsys):
     root = _workspace(tmp_path, FACT)
 

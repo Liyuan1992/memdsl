@@ -8,12 +8,15 @@ Map v1 remains a separate compatibility surface.
 
 from __future__ import annotations
 
-import base64
 from collections import Counter
 import hashlib
-import json
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
+from memdsl._wire import (
+    _blocked_page, PageCursor, bounded_integer as _validated_int,
+    decode_page, digest_json as _digest_json,
+    encode_page, fitting_prefix, json_size as _json_bytes,
+)
 from memdsl.compiler import WorkspaceInput, ensure_compiled
 from memdsl.model import Declaration
 from memdsl.view import ResolvedView, resolve_view
@@ -68,14 +71,9 @@ def build_memory_catalog(
     normalized filters, order, and representation.  A cursor from another
     source revision raises ``CatalogCursorError(code='cursor_stale')``.
     """
-    schema_version = (
-        CATALOG_SCHEMA_V2
-        if isinstance(source, ResolvedView) and source.enforcement_active
-        else CATALOG_SCHEMA
-    )
     return _build_memory_catalog(
         source,
-        schema_version=schema_version,
+        schemas=(CATALOG_SCHEMA, CATALOG_SCHEMA_V2),
         module=module,
         types=types,
         subject=subject,
@@ -88,24 +86,10 @@ def build_memory_catalog(
     )
 
 
-def _build_mcp_memory_catalog(
-    source: CatalogSource,
-    **kwargs,
-) -> dict:
-    """Build the MCP schema variant while preserving the same byte budget."""
-    schema_version = (
-        MCP_CATALOG_SCHEMA_V2
-        if isinstance(source, ResolvedView) and source.enforcement_active
-        else MCP_CATALOG_SCHEMA
-    )
-    return _build_memory_catalog(
-        source, schema_version=schema_version, **kwargs)
-
-
 def _build_memory_catalog(
     source: CatalogSource,
     *,
-    schema_version: str,
+    schemas: Tuple[str, str],
     module: Optional[str],
     types: Optional[Sequence[str]],
     subject: Optional[str],
@@ -116,6 +100,8 @@ def _build_memory_catalog(
     order: str,
     representation: str,
 ) -> dict:
+    legacy_schema, enforced_schema = schemas
+    schema_version = enforced_schema if isinstance(source, ResolvedView) and source.enforcement_active else legacy_schema
     page_limit = _validated_int(
         limit, "limit", minimum=1, maximum=CATALOG_MAX_LIMIT)
     byte_limit = _validated_int(
@@ -144,26 +130,10 @@ def _build_memory_catalog(
         view = resolve_view(ensure_compiled(source))
     enforced = view.enforcement_active
     if view.blocked:
-        result = {
-            "ok": False,
-            "schema_version": schema_version,
-            "status": "compiler_error",
-            "view": view.envelope(include_diagnostics=False),
-            "summary": view.public_counts(),
-            "returned_items": 0,
-            "available_items": 0,
-            "items": [],
-            "truncated": False,
-            "next_cursor": None,
-            "completeness": "blocked",
-            "next_actions": [
-                "Run lint and repair blocking identity/source diagnostics."
-            ],
-        }
-        if _json_bytes(result) > byte_limit:
-            raise ValueError(
-                "max_bytes is too small for the Catalog error envelope")
-        return result
+        return _blocked_page(schema_version, view.envelope(include_diagnostics=False),
+                             {"summary": view.public_counts(), "returned_items": 0,
+                              "available_items": 0, "items": []},
+                             surface="Catalog", max_bytes=byte_limit)
     authoritative_objects = {id(item) for item in view.authoritative}
     serviceable = tuple(view.authoritative) + tuple(view.provisional)
     filtered = tuple(
@@ -177,9 +147,7 @@ def _build_memory_catalog(
     grouped: Dict[str, List[Declaration]] = {}
     for declaration in filtered:
         grouped.setdefault(declaration.module or "", []).append(declaration)
-    module_names = sorted(grouped)
-    if normalized_order == "desc":
-        module_names.reverse()
+    module_names = sorted(grouped, reverse=normalized_order == "desc")
     items = [
         _module_item(name, grouped[name], authoritative_objects)
         for name in module_names
@@ -200,14 +168,13 @@ def _build_memory_catalog(
         "order": normalized_order,
         "representation": normalized_representation,
     })
+    page_cursor = PageCursor(
+        CATALOG_CONTRACT_VERSION, CATALOG_CURSOR_VERSION, CatalogCursorError,
+        "cursor filters, order, or representation changed", ("o",), "cursor offset is invalid",
+    )
     offset = 0
     if cursor:
-        offset = _decode_cursor(
-            str(cursor),
-            source_fingerprint=view.context.source_fingerprint,
-            view_id=view.view_id,
-            request_hash=request_hash,
-        )
+        offset, = page_cursor.decode(str(cursor), view, request_hash)
         if offset > len(items):
             raise CatalogCursorError(
                 "invalid_cursor", "cursor offset exceeds the available Catalog")
@@ -225,11 +192,11 @@ def _build_memory_catalog(
     if enforced:
         summary["declarations_excluded"] = view.public_counts()["excluded"]
     vocabulary = _catalog_vocabulary(filtered)
-    compact_vocabulary = {
-        key: value
-        for key, value in vocabulary.items()
-        if key.endswith("_total") or key.endswith("_truncated")
-    }
+    view_metadata = view.envelope(include_diagnostics=False) if enforced else view.metadata()
+    diagnostic_summary = (
+        view.envelope(include_diagnostics=False, include_quarantined=False)["diagnostic_summary"]
+        if enforced else view.diagnostic_summary()
+    )
 
     def payload_for(
         selected: Sequence[dict],
@@ -239,12 +206,7 @@ def _build_memory_catalog(
     ) -> dict:
         next_offset = offset + len(selected)
         next_cursor = (
-            _encode_cursor(
-                source_fingerprint=view.context.source_fingerprint,
-                view_id=view.view_id,
-                request_hash=request_hash,
-                offset=next_offset,
-            )
+            page_cursor.encode(view, request_hash, next_offset)
             if has_more else None
         )
         next_actions = [
@@ -259,15 +221,8 @@ def _build_memory_catalog(
             "ok": True,
             "schema_version": schema_version,
             "status": "ok",
-            "view": (
-                view.envelope(include_diagnostics=False)
-                if enforced else view.metadata()),
-            "diagnostic_summary": (
-                view.envelope(
-                    include_diagnostics=False,
-                    include_quarantined=False,
-                )["diagnostic_summary"]
-                if enforced else view.diagnostic_summary()),
+            "view": view_metadata,
+            "diagnostic_summary": diagnostic_summary,
             "filters": filters,
             "order": normalized_order,
             "representation": normalized_representation,
@@ -285,11 +240,7 @@ def _build_memory_catalog(
             "next_actions": next_actions,
         }
         if enforced:
-            payload["quarantined"] = [
-                {"id": item.id, "reasons": list(view.reasons_for(item))}
-                for item in view.quarantined[:20]
-            ]
-            payload["quarantined_truncated"] = len(view.quarantined) > 20
+            payload.update(view._quarantine_preview(view.quarantined))
         if normalized_representation == "structured":
             payload["items"] = list(selected)
         else:
@@ -301,35 +252,32 @@ def _build_memory_catalog(
     empty = payload_for(
         (), vocabulary_payload=vocabulary_payload, has_more=remaining)
     if _json_bytes(empty) > byte_limit:
-        vocabulary_payload = compact_vocabulary
+        vocabulary_payload = {
+            key: value for key, value in vocabulary.items()
+            if key.endswith(("_total", "_truncated"))
+        }
         empty = payload_for(
             (), vocabulary_payload=vocabulary_payload, has_more=remaining)
     if _json_bytes(empty) > byte_limit:
         raise ValueError(
             "max_bytes is too small for the Catalog envelope; increase the budget")
 
-    selected: List[dict] = []
-    for item in items[offset: offset + page_limit]:
-        prospective = selected + [item]
-        has_more = offset + len(prospective) < len(items)
-        payload = payload_for(
-            prospective,
-            vocabulary_payload=vocabulary_payload,
-            has_more=has_more,
-        )
-        if _json_bytes(payload) > byte_limit:
-            break
-        selected.append(item)
+    page = items[offset:offset + page_limit]
+    final = bool(page) and offset + len(page) == len(items)
 
-    has_more = offset + len(selected) < len(items)
-    result = payload_for(
-        selected,
-        vocabulary_payload=vocabulary_payload,
-        has_more=has_more,
-    )
-    if _json_bytes(result) > byte_limit:  # defensive: cursor digit growth
-        raise AssertionError("Catalog byte budget accounting drifted")
-    return result
+    def partial(selected):
+        return payload_for(selected, vocabulary_payload=vocabulary_payload, has_more=True)
+
+    # Match the v1 first-overflow rule. Only the last item can remove
+    # the cursor, so every preceding nonempty prefix grows monotonically.
+    selected = fitting_prefix(
+        page[:-1] if final else page,
+        lambda prefix: _json_bytes(partial(prefix)) <= byte_limit)
+    if final and len(selected) + 1 == len(page):
+        complete = payload_for(page, vocabulary_payload=vocabulary_payload, has_more=False)
+        if _json_bytes(complete) <= byte_limit:
+            return complete
+    return partial(selected) if selected else empty
 
 
 def _module_item(
@@ -379,27 +327,17 @@ def _bounded_values(prefix: str, values: Iterable[str], limit: int) -> dict:
 
 
 def _catalog_vocabulary(declarations: Sequence[Declaration]) -> dict:
-    return {
-        **_bounded_values(
-            "modules",
-            (item.module or "(none)" for item in declarations),
-            _VOCABULARY_LIMIT,
-        ),
-        **_bounded_values(
-            "types", (item.kind for item in declarations), _VOCABULARY_LIMIT),
-        **_bounded_values(
-            "runtime_roles",
-            (item.runtime_role for item in declarations),
-            _VOCABULARY_LIMIT,
-        ),
-        **_bounded_values(
-            "statuses", (item.status for item in declarations), _VOCABULARY_LIMIT),
-        **_bounded_values(
-            "subjects",
-            (item.subject for item in declarations if item.subject),
-            _VOCABULARY_LIMIT,
-        ),
+    dimensions = {
+        "modules": (item.module or "(none)" for item in declarations),
+        "types": (item.kind for item in declarations),
+        "runtime_roles": (item.runtime_role for item in declarations),
+        "statuses": (item.status for item in declarations),
+        "subjects": (item.subject for item in declarations if item.subject),
     }
+    vocabulary = {}
+    for name, values in dimensions.items():
+        vocabulary.update(_bounded_values(name, values, _VOCABULARY_LIMIT))
+    return vocabulary
 
 
 def _render_catalog_text(payload: dict, items: Sequence[dict]) -> str:
@@ -426,67 +364,6 @@ def _render_catalog_text(payload: dict, items: Sequence[dict]) -> str:
     return "\n".join(lines)
 
 
-def _encode_cursor(
-    *,
-    source_fingerprint: str,
-    view_id: str,
-    request_hash: str,
-    offset: int,
-) -> str:
-    payload = {
-        "v": CATALOG_CURSOR_VERSION,
-        "s": source_fingerprint,
-        "w": view_id,
-        "r": request_hash,
-        "o": offset,
-    }
-    raw = json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    body = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-    checksum = hashlib.sha256(
-        (CATALOG_CONTRACT_VERSION + ":" + body).encode("ascii")
-    ).hexdigest()[:24]
-    return body + "." + checksum
-
-
-def _decode_cursor(
-    token: str,
-    *,
-    source_fingerprint: str,
-    view_id: str,
-    request_hash: str,
-) -> int:
-    try:
-        body, checksum = token.split(".", 1)
-        expected = hashlib.sha256(
-            (CATALOG_CONTRACT_VERSION + ":" + body).encode("ascii")
-        ).hexdigest()[:24]
-        if checksum != expected:
-            raise ValueError("checksum")
-        padding = "=" * (-len(body) % 4)
-        decoded = base64.urlsafe_b64decode((body + padding).encode("ascii"))
-        payload = json.loads(decoded.decode("utf-8"))
-    except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
-        raise CatalogCursorError(
-            "invalid_cursor", "cursor is malformed or has invalid integrity") from exc
-    if not isinstance(payload, dict) or payload.get("v") != CATALOG_CURSOR_VERSION:
-        raise CatalogCursorError("invalid_cursor", "cursor version is unsupported")
-    if payload.get("s") != source_fingerprint or payload.get("w") != view_id:
-        raise CatalogCursorError(
-            "cursor_stale", "source fingerprint or view id changed")
-    if payload.get("r") != request_hash:
-        raise CatalogCursorError(
-            "cursor_mismatch", "cursor filters, order, or representation changed")
-    offset = payload.get("o")
-    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
-        raise CatalogCursorError("invalid_cursor", "cursor offset is invalid")
-    return offset
-
-
 def _normalize_filter_values(
     values: Optional[Sequence[str]],
     name: str,
@@ -509,13 +386,9 @@ def _normalize_filter_value(
     *,
     allow_none: bool,
 ) -> Optional[str]:
-    if value is None:
-        if allow_none:
-            return None
-        raise ValueError(f"{name} values must be non-empty strings")
-    if not isinstance(value, str):
+    if value is not None and not isinstance(value, str):
         raise ValueError(f"{name} values must be strings")
-    normalized = value.strip()
+    normalized = value.strip() if value is not None else ""
     if not normalized:
         if allow_none:
             return None
@@ -534,37 +407,5 @@ def _bounded_label(value: str) -> str:
     digest = hashlib.sha256(encoded).hexdigest()[:10]
     suffix = ("…#" + digest).encode("utf-8")
     room = _LABEL_MAX_BYTES - len(suffix)
-    prefix = encoded[:room]
-    while prefix:
-        try:
-            decoded = prefix.decode("utf-8")
-            return decoded + "…#" + digest
-        except UnicodeDecodeError:
-            prefix = prefix[:-1]
-    return "#" + digest
-
-
-def _validated_int(value, name: str, *, minimum: int, maximum: int) -> int:
-    if not isinstance(value, int) or isinstance(value, bool):
-        raise ValueError(f"{name} must be an integer")
-    if value < minimum or value > maximum:
-        raise ValueError(f"{name} must be between {minimum} and {maximum}")
-    return value
-
-
-def _json_bytes(payload: object) -> int:
-    return len(json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8"))
-
-
-def _digest_json(payload: object) -> str:
-    return hashlib.sha256(json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")).hexdigest()
+    # The source is valid UTF-8, so only a split trailing code point can be lost.
+    return encoded[:room].decode("utf-8", errors="ignore") + "…#" + digest

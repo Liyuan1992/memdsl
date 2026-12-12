@@ -26,6 +26,8 @@ the v3 feature gate so v1/v2 remain fail-closed.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
+import re
 from typing import Any, List, Optional, Tuple
 
 
@@ -47,72 +49,100 @@ class Token:
     line: int
 
 
-_PUNCT = set("{}[]:,")
+@dataclass
+class _StringList(Token):
+    items: List[str]
 
 
-def _tokenize(text: str, file: str) -> List[Token]:
+@dataclass
+class _ScalarField(Token):
+    item: str
+
+
+_PUNCT = frozenset("{}[]:,")
+_ATOM = re.compile(r'[^ \t\r\n#{}\[\]:,"(]+')
+# Collapse a common field prefix into the same individual tokens. Restrict
+# the optional value to a simple single-line string; the full scanner handles
+# escaped and multiline strings and all non-string values.
+_SIMPLE_FIELD = re.compile(
+    r'([^ \t\r\n#{}\[\]:,"(]+)[ \t]*:[ \t]*(?:"([^"\\\r\n]*)")?')
+_QUOTED = re.compile(r'"([^"\\]*(?:\\[\s\S][^"\\]*)*)"')
+_ESCAPED = re.compile(r'\\([\s\S])')
+_ESCAPES = {"n": "\n", "t": "\t"}
+# This grammar admits only literal lists whose escapes have identical DSL
+# and JSON meanings. Other DSL values continue through the regular parser.
+_JSON_STRING = r'"[^"\\]*(?:\\["\\/nt][^"\\]*)*"'
+_GAP = r"[ \t\r\n]*"
+_STRING_LIST = re.compile(r"\[" + _GAP + _JSON_STRING + "(?:" + _GAP + "," +
+                          _GAP + _JSON_STRING + ")*" + _GAP + r"\]")
+_ARRAY_READER = json.JSONDecoder(strict=False)
+
+
+def _tokenize(text: str, file: str, *, pack_fields: bool = False) -> List[Token]:
     tokens: List[Token] = []
     i, line = 0, 1
     n = len(text)
+    pack_string_lists = type(text) is str
     while i < n:
         ch = text[i]
-        if ch == "\n":
-            line += 1
+        start = i
+        start_line = line
+        if ch in " \t\r\n":
+            line += ch == "\n"
             i += 1
-        elif ch in " \t\r":
-            i += 1
-        elif ch == "#":
-            while i < n and text[i] != "\n":
-                i += 1
-        elif ch == '"':
-            start_line = line
-            i += 1
-            buf = []
-            while i < n and text[i] != '"':
-                if text[i] == "\\" and i + 1 < n:
-                    esc = text[i + 1]
-                    buf.append({"n": "\n", "t": "\t", '"': '"', "\\": "\\"}.get(esc, esc))
-                    i += 2
-                else:
-                    if text[i] == "\n":
-                        line += 1
-                    buf.append(text[i])
-                    i += 1
-            if i >= n:
-                raise ParseError("unterminated string", file, start_line)
-            i += 1
-            tokens.append(Token("string", "".join(buf), start_line))
-        elif ch in _PUNCT:
+            continue
+        if ch == "#":
+            newline = text.find("\n", i)
+            i = n if newline < 0 else newline
+            continue
+        if pack_string_lists and ch == "[" and _STRING_LIST.match(text, i):
+            value, end = _ARRAY_READER.raw_decode(text, i)
+            tokens.append(_StringList("punct", "[", line, value))
+            line += text.count("\n", i, end)
+            tokens.append(Token("punct", "]", line))
+            i = end
+            continue
+        if ch in _PUNCT:
             tokens.append(Token("punct", ch, line))
             i += 1
-        else:
-            start = i
-            start_line = line
-            while i < n and text[i] not in " \t\r\n#" and text[i] not in _PUNCT and text[i] != '"':
-                if text[i] == "(":
-                    # call-like atom: consume until matching ')'
-                    depth = 0
-                    while i < n:
-                        if text[i] == "(":
-                            depth += 1
-                        elif text[i] == ")":
-                            depth -= 1
-                            if depth == 0:
-                                i += 1
-                                break
-                        elif text[i] == "\n":
-                            line += 1
-                        i += 1
-                    break
+            continue
+        if ch == '"':
+            quoted = _QUOTED.match(text, i)
+            if quoted is None:
+                raise ParseError("unterminated string", file, start_line)
+            value = quoted[1]
+            line += value.count("\n")
+            if "\\" in value:
+                value = _ESCAPED.sub(lambda m: _ESCAPES.get(m[1], m[1]), value)
+            tokens.append(Token("string", value, start_line))
+            i = quoted.end()
+            continue
+        if ch != "(":
+            field = _SIMPLE_FIELD.match(text, i) if pack_fields else None
+            if field is not None:
+                if field[2] is not None:
+                    tokens.append(_ScalarField("atom", field[1], line, field[2]))
+                else:
+                    tokens.append(Token("atom", field[1], line))
+                    tokens.append(Token("punct", ":", line))
+                i = field.end()
+                continue
+            i = _ATOM.match(text, i).end()
+        if text.startswith("(", i):
+            # A call-like atom includes its balanced parentheses verbatim.
+            i += 1
+            depth = 1
+            while i < n and depth:
+                ch = text[i]
+                depth += (ch == "(") - (ch == ")")
+                line += ch == "\n"
                 i += 1
-            atom = text[start:i]
-            if atom:
-                tokens.append(Token("atom", atom, start_line))
+        tokens.append(Token("atom", text[start:i], start_line))
     return tokens
 
 
 @dataclass
-class RawDeclaration:
+class _RawSource:
     kind: str
     name: str
     fields: dict  # str -> str | list | dict (nested block)
@@ -121,28 +151,29 @@ class RawDeclaration:
     module: Optional[str] = None
 
 
-@dataclass
-class RawExplicitEdge:
+class RawDeclaration(_RawSource):
+    """One memory declaration before type resolution."""
+
+
+class RawExplicitEdge(_RawSource):
     """One first-class explicit Edge source declaration."""
 
-    kind: str
-    name: str
-    fields: dict
-    file: str
-    line: int
-    module: Optional[str] = None
 
-
-@dataclass
-class RawEdgeLifecycleEvent:
+class RawEdgeLifecycleEvent(_RawSource):
     """One append-only lifecycle event for a stable explicit Edge id."""
 
-    kind: str
-    name: str
-    fields: dict
-    file: str
-    line: int
-    module: Optional[str] = None
+
+def _source_form(kind):
+    """Collection, raw constructor, and canonical kind for one source spelling."""
+    if kind in EXPLICIT_EDGE_KINDS:
+        return "explicit_edges", RawExplicitEdge, "relation_edge"
+    if kind in EDGE_EVENT_KINDS:
+        return "edge_events", RawEdgeLifecycleEvent, "relation_edge_event"
+    return "declarations", RawDeclaration, kind
+
+
+def _document_items(doc):
+    return [*doc.declarations, *doc.explicit_edges, *doc.edge_events]
 
 
 @dataclass(frozen=True)
@@ -170,15 +201,24 @@ class _Parser:
         self.tokens = tokens
         self.file = file
         self.pos = 0
+        self.end = len(tokens)
 
     def _peek(self) -> Optional[Token]:
-        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
+        return self.tokens[self.pos] if self.pos < self.end else None
 
     def _next(self) -> Token:
-        tok = self._peek()
-        if tok is None:
+        if self.pos == self.end:
             last_line = self.tokens[-1].line if self.tokens else 0
             raise ParseError("unexpected end of file", self.file, last_line)
+        tok = self.tokens[self.pos]
+        if isinstance(tok, _ScalarField):
+            # A field-shaped sequence outside a block still has the original
+            # three-token grammar and diagnostics.
+            self.tokens[self.pos:self.pos + 1] = (
+                Token("atom", tok.value, tok.line), Token("punct", ":", tok.line),
+                Token("string", tok.item, tok.line))
+            self.end += 2
+            tok = self.tokens[self.pos]
         self.pos += 1
         return tok
 
@@ -194,40 +234,24 @@ class _Parser:
             tok = self._next()
             if tok.kind != "atom":
                 raise ParseError(f"expected keyword or kind, got '{tok.value}'", self.file, tok.line)
-            if tok.value == "module":
-                name = self._next()
-                if name.kind != "atom":
-                    raise ParseError("expected module name", self.file, name.line)
+            name = self._next()
+            kind = tok.value
+            if name.kind != "atom":
+                expected = {"module": "expected module name", "use": "expected symbol after 'use'"}
+                raise ParseError(expected.get(kind, f"expected declaration name after '{kind}'"),
+                                 self.file, name.line)
+            if kind == "module":
                 doc.module = name.value
                 doc.module_statements.append(SourceStatement(name.value, tok.line))
-            elif tok.value == "use":
-                name = self._next()
-                if name.kind != "atom":
-                    raise ParseError("expected symbol after 'use'", self.file, name.line)
+            elif kind == "use":
                 doc.uses.append(name.value)
                 doc.use_statements.append(SourceStatement(name.value, tok.line))
             else:
-                kind = tok.value
-                name_tok = self._next()
-                if name_tok.kind != "atom":
-                    raise ParseError(f"expected declaration name after '{kind}'", self.file, name_tok.line)
                 fields = self._parse_block()
-                item_kwargs = {
-                    "kind": kind,
-                    "name": name_tok.value,
-                    "fields": fields,
-                    "file": self.file,
-                    "line": tok.line,
-                }
-                if kind in EXPLICIT_EDGE_KINDS:
-                    doc.explicit_edges.append(RawExplicitEdge(**item_kwargs))
-                elif kind in EDGE_EVENT_KINDS:
-                    doc.edge_events.append(RawEdgeLifecycleEvent(**item_kwargs))
-                else:
-                    doc.declarations.append(RawDeclaration(**item_kwargs))
-        for item in (
-            list(doc.declarations) + list(doc.explicit_edges) + list(doc.edge_events)
-        ):
+                collection, raw_type, _ = _source_form(kind)
+                getattr(doc, collection).append(raw_type(
+                    kind=kind, name=name.value, fields=fields, file=self.file, line=tok.line))
+        for item in _document_items(doc):
             item.module = doc.module
         return doc
 
@@ -238,6 +262,10 @@ class _Parser:
             tok = self._peek()
             if tok is None:
                 raise ParseError("unterminated block", self.file, self.tokens[-1].line)
+            if isinstance(tok, _ScalarField):
+                fields[tok.value] = tok.item
+                self.pos += 1
+                continue
             if tok.kind == "punct" and tok.value == "}":
                 self._next()
                 return fields
@@ -267,7 +295,10 @@ class _Parser:
         raise ParseError(f"unexpected value '{tok.value}'", self.file, tok.line)
 
     def _parse_list(self) -> List[Any]:
-        self._expect_punct("[")
+        opening = self._expect_punct("[")
+        if isinstance(opening, _StringList):
+            self.pos += 1  # the closing bracket is the next token
+            return opening.items
         items: List[Any] = []
         while True:
             tok = self._peek()
@@ -284,7 +315,7 @@ class _Parser:
 
 def parse_text(text: str, file: str = "<text>") -> Document:
     """Parse `.mem` source text into a Document."""
-    return _Parser(_tokenize(text, file), file).parse_document()
+    return _Parser(_tokenize(text, file, pack_fields=type(text) is str), file).parse_document()
 
 
 def parse_file(path: str) -> Document:

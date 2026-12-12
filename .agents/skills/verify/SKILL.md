@@ -48,12 +48,14 @@ lands in `<workspace>/.memdsl/`):
 2. `memory_query` must NOT serve the pending declaration.
 3. `memdsl review list/show/approve <ws> <id>` → approve appends to
    `approved.mem` (or `--into`), double-approve exits 1.
-4. Re-query: the approved id now appears. Check `.memdsl/audit.log`
-   actions are `["propose", "approve"]`.
+4. Re-query and check the approved id. For a clean store with default queue
+   routing, the audit actions are `["propose", "route", "approve"]`. The
+   second approval attempt must leave the audit sequence intact.
 
 ## Gotchas
 
 - Scope probe: `--scopes read:summary` must make `memory_query` /
   `memory_explain` return isError tool results while resources still read.
 - `init.serverInfo.version` reports the MCP SDK version, not memdsl's.
-- Workspace reload is mtime+size based; tests bump mtime with `os.utime`.
+- The reload signature covers source contents and membership. An equal-size
+  source edit with the original mtime restored must be visible on the next read.

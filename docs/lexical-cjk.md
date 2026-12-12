@@ -10,6 +10,10 @@ semantic paraphrase matching. A single character query does not match inside
 a longer Han run; multi-character words are the intended retrieval unit.
 
 Both indexed candidate selection and legacy scoring use the same tokenizer.
+Compliance applicability uses the same Han bigrams with its own English
+stopwords. Literal and regex guards keep their declared matching rules.
+The synthetic `examples/bilingual-check` benchmark pairs Chinese, English
+and mixed tasks with expected verdicts, applicable rules and exceptions.
 `LEXICAL_CONTRACT_VERSION` participates in the compiled fingerprint, so old
 ASCII-only compiled identities are not reused. Source files, review history,
 and declaration IDs do not change. Recompile in-memory workspaces after

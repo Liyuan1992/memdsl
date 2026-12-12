@@ -68,6 +68,38 @@ def test_tools_registered(server):
     assert names == set(TOOL_NAMES)
 
 
+def test_builtin_mcp_read_hints_match_workspace_effects(workspace_dir, server):
+    # Use the standalone transport's own service. Embedders can override any
+    # operation, so the server must not make this promise for their services.
+    from inspect import signature
+    transport = build_mcp_server(workspace_paths=[str(workspace_dir)])
+    if "annotations" not in signature(transport.tool).parameters:
+        pytest.skip("This MCP SDK predates tool annotations")
+    calls = {
+        "memory_catalog": {},
+        "memory_query": {"query": "schedule a meeting"},
+        "memory_trace": {"anchors": ["boundary:schedule.no_meetings_before_10"]},
+        "memory_check": {"task": "schedule a meeting", "candidate": "Meeting at 09:30."},
+        "memory_explain": {"id": "boundary:schedule.no_meetings_before_10"},
+        "memory_list": {},
+    }
+    tools = asyncio.run(transport.list_tools())
+    annotated = {tool.name: tool.annotations.model_dump(by_alias=True)
+                 for tool in tools if tool.annotations is not None}
+    assert set(annotated) == set(calls)
+    assert all(h["readOnlyHint"] and h["openWorldHint"] is False for h in annotated.values())
+    assert all(tool.annotations is None for tool in asyncio.run(server.list_tools()))
+
+    def directory_state():
+        return {p.relative_to(workspace_dir): (p.read_bytes(), p.stat().st_mtime_ns) if p.is_file() else None
+                for p in workspace_dir.rglob("*")}
+
+    before = directory_state()
+    for name, args in calls.items():
+        asyncio.run(transport.call_tool(name, args))
+        assert directory_state() == before
+
+
 def test_memory_propose_tool_does_not_accept_attestation_fields(server):
     tools = asyncio.run(server.list_tools())
     tool = next(item for item in tools if item.name == "memory_propose")

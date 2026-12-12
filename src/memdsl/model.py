@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import datetime as _dt
 import os
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Tuple, Union
+from typing import Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
+from memdsl._source_paths import source_directories
 from memdsl.parser import (
     EDGE_EVENT_KINDS,
     EXPLICIT_EDGE_KINDS,
@@ -32,7 +34,22 @@ EXCLUDED_STATUSES = {"superseded", "retracted", "archived"}
 EDGE_INACTIVE_STATUSES = {
     "candidate", "disputed", "quarantined", "retracted", "superseded",
 }
-EDGE_LIFECYCLE_ACTIONS = frozenset({"confirm", "dispute", "retract", "supersede"})
+_EDGE_STATUSES = frozenset(EDGE_INACTIVE_STATUSES | ACTIVE_STATUSES)
+_EDGE_TRANSITIONS = {"confirm": "active", "dispute": "disputed", "retract": "retracted",
+                     "supersede": "superseded"}
+EDGE_LIFECYCLE_ACTIONS = frozenset(_EDGE_TRANSITIONS)
+
+
+_WIRE_DECLARATION_ALIASES = {"type": "kind", "claim": "claim_text", "rule": "claim_text"}
+
+
+def _declaration_fields(item, *names):
+    """Project only the requested source attributes for a specific wire contract."""
+    result = {}
+    for name in names:
+        value = getattr(item, _WIRE_DECLARATION_ALIASES.get(name, name))
+        result[name] = sorted(value) if name == "capabilities" else value
+    return result
 
 
 @dataclass
@@ -172,43 +189,19 @@ class Declaration:
 
 
 @dataclass
-class ExplicitEdge:
-    """A stable, evidence-bearing relation between two declaration ids.
-
-    ``relation_edge`` and ``explicit_edge`` are accepted source spellings, but
-    both compile to the canonical identity ``relation_edge:<name>``.
-    """
-
+class _EdgeSource:
     name: str
     fields: dict
     file: str
     line: int
     module: Optional[str] = None
-    source_kind: str = "relation_edge"
+
+    def _text_field(self, key: str) -> str:
+        return str(self.fields.get(key, ""))
 
     @property
     def id(self) -> str:
-        return f"relation_edge:{self.name}"
-
-    @property
-    def kind(self) -> str:
-        return "relation_edge"
-
-    @property
-    def source_ref(self) -> str:
-        return str(self.fields.get("source", ""))
-
-    @property
-    def declared_by_ref(self) -> str:
-        return str(self.fields.get("declared_by", ""))
-
-    @property
-    def target_ref(self) -> str:
-        return str(self.fields.get("target", ""))
-
-    @property
-    def relation(self) -> str:
-        return str(self.fields.get("relation", ""))
+        return f"{self.kind}:{self.name}"
 
     @property
     def evidence(self) -> Optional[dict]:
@@ -220,37 +213,19 @@ class ExplicitEdge:
         value = self.fields.get("lifecycle")
         result = dict(value) if isinstance(value, dict) else {}
         if "status" not in result:
-            result["status"] = str(self.fields.get("status", "candidate"))
+            result["status"] = str(self.fields.get("status", self._default_status))
         return result
 
     @property
     def status(self) -> str:
-        return str(self.lifecycle.get("status", "candidate"))
-
-    @property
-    def runtime_role(self) -> str:
-        return "edge"
-
-    @property
-    def capabilities(self) -> frozenset:
-        return frozenset({"explicit_edge", "relation_edge"})
+        return str(self.lifecycle["status"])
 
     def has_capability(self, name: str) -> bool:
         return name in self.capabilities
 
     @property
-    def scope(self) -> Optional[str]:
-        value = self.fields.get("scope")
-        return str(value) if value is not None else None
-
-    @property
     def force(self) -> Optional[str]:
         return None
-
-    @property
-    def access_policy(self) -> dict:
-        value = self.fields.get("access_policy", self.fields.get("access"))
-        return dict(value) if isinstance(value, dict) else {}
 
     @property
     def subject(self) -> Optional[str]:
@@ -261,19 +236,61 @@ class ExplicitEdge:
 
 
 @dataclass
-class EdgeLifecycleEvent:
-    """Append-only confirm/dispute/retract/supersede event for one Edge."""
+class ExplicitEdge(_EdgeSource):
+    """A stable, evidence-bearing relation between two declaration ids.
 
-    name: str
-    fields: dict
-    file: str
-    line: int
-    module: Optional[str] = None
-    source_kind: str = "relation_edge_event"
+    ``relation_edge`` and ``explicit_edge`` are accepted source spellings, but
+    both compile to the canonical identity ``relation_edge:<name>``.
+    """
+
+    source_kind: str = "relation_edge"
+    _default_status = "candidate"
 
     @property
-    def id(self) -> str:
-        return f"relation_edge_event:{self.name}"
+    def kind(self) -> str:
+        return "relation_edge"
+
+    @property
+    def source_ref(self) -> str:
+        return self._text_field("source")
+
+    @property
+    def declared_by_ref(self) -> str:
+        return self._text_field("declared_by")
+
+    @property
+    def target_ref(self) -> str:
+        return self._text_field("target")
+
+    @property
+    def relation(self) -> str:
+        return self._text_field("relation")
+
+    @property
+    def runtime_role(self) -> str:
+        return "edge"
+
+    @property
+    def capabilities(self) -> frozenset:
+        return frozenset({"explicit_edge", "relation_edge"})
+
+    @property
+    def scope(self) -> Optional[str]:
+        value = self.fields.get("scope")
+        return str(value) if value is not None else None
+
+    @property
+    def access_policy(self) -> dict:
+        value = self.fields.get("access_policy", self.fields.get("access"))
+        return dict(value) if isinstance(value, dict) else {}
+
+
+@dataclass
+class EdgeLifecycleEvent(_EdgeSource):
+    """Append-only confirm/dispute/retract/supersede event for one Edge."""
+
+    source_kind: str = "relation_edge_event"
+    _default_status = "active"
 
     @property
     def kind(self) -> str:
@@ -281,36 +298,19 @@ class EdgeLifecycleEvent:
 
     @property
     def edge_ref(self) -> str:
-        return str(self.fields.get("edge", ""))
+        return self._text_field("edge")
 
     @property
     def action(self) -> str:
-        return str(self.fields.get("action", ""))
+        return self._text_field("action")
 
     @property
     def event_at(self) -> str:
-        return str(self.fields.get("event_at", ""))
+        return self._text_field("event_at")
 
     @property
     def replacement_ref(self) -> str:
-        return str(self.fields.get("replacement", ""))
-
-    @property
-    def evidence(self) -> Optional[dict]:
-        value = self.fields.get("evidence")
-        return value if isinstance(value, dict) else None
-
-    @property
-    def lifecycle(self) -> dict:
-        value = self.fields.get("lifecycle")
-        result = dict(value) if isinstance(value, dict) else {}
-        if "status" not in result:
-            result["status"] = str(self.fields.get("status", "active"))
-        return result
-
-    @property
-    def status(self) -> str:
-        return str(self.lifecycle.get("status", "active"))
+        return self._text_field("replacement")
 
     @property
     def runtime_role(self) -> str:
@@ -320,27 +320,90 @@ class EdgeLifecycleEvent:
     def capabilities(self) -> frozenset:
         return frozenset({"explicit_edge", "relation_edge", "edge_lifecycle"})
 
-    def has_capability(self, name: str) -> bool:
-        return name in self.capabilities
-
     @property
     def scope(self) -> Optional[str]:
-        return None
-
-    @property
-    def force(self) -> Optional[str]:
         return None
 
     @property
     def access_policy(self) -> dict:
         return {}
 
-    @property
-    def subject(self) -> Optional[str]:
-        return None
 
-    def relations(self) -> Dict[str, List[str]]:
-        return {}
+def _edge_lookup_id(reference: str) -> str:
+    """Workspace and lifecycle lookups accept a bare name or a prefixed name."""
+    return "relation_edge:" + str(reference or "").split(":", 1)[-1]
+
+
+_EDGE_FIELDS = frozenset({
+    "declared_by", "source", "target", "relation", "evidence", "lifecycle",
+    "status", "scope", "access_policy", "access",
+})
+_EVENT_FIELDS = frozenset({
+    "edge", "action", "event_at", "replacement", "evidence", "lifecycle", "status",
+})
+
+
+def _edge_envelope_issues(item, allowed, prefix, label, evidence_description, *, authority):
+    if not allowed.issuperset(item.fields):
+        unknown = set(item.fields) - allowed
+        for name in unknown if authority else sorted(unknown):
+            yield f"unknown_{prefix}_field", f"{label} does not allow field '{name}'"
+    evidence = item.evidence
+    if evidence is None or (authority and not isinstance(evidence, Mapping)):
+        yield f"missing_{prefix}_evidence", f"{label} requires {evidence_description}"
+    else:
+        for key in ("source", "quote"):
+            text = evidence.get(key)
+            if not isinstance(text, str) or not (text if authority else str(text)):
+                yield f"invalid_{prefix}_evidence", f"{label} evidence requires non-empty '{key}'"
+    if not isinstance(item.fields.get("lifecycle"), dict):
+        yield f"invalid_{prefix}_lifecycle", f"{label} requires a lifecycle block"
+
+
+def _edge_issues(edge, *, authority=False):
+    label = f"explicit Edge '{edge.id}'"
+    yield from _edge_envelope_issues(edge, _EDGE_FIELDS, "edge", label, "an evidence block", authority=authority)
+    for key, value in (("declared_by", edge.declared_by_ref), ("source", edge.source_ref),
+                       ("target", edge.target_ref), ("relation", edge.relation)):
+        if not value and (key != "relation" or not authority):
+            yield f"missing_edge_{key}", f"{label} requires field '{key}'"
+        elif key != "relation" and ":" not in value:
+            yield f"edge_{key}_requires_full_id", f"{label} {key} must be an exact full declaration id (type:name)"
+    if edge.status not in _EDGE_STATUSES:
+        yield "invalid_edge_lifecycle", f"{label} lifecycle status must be one of {', '.join(sorted(_EDGE_STATUSES))}"
+    access = edge.fields.get("access_policy", edge.fields.get("access"))
+    if access is None or (authority and access == {}):
+        return
+    # In-memory compilation accepts arbitrary mappings. A Source access block
+    # inspected by the linter must be a dict, just like one read by the parser.
+    if not isinstance(access, Mapping if authority else dict):
+        yield "invalid_edge_access_policy", f"{label} access policy must be a block"
+    else:
+        bad = {key for key, value in access.items() if key not in {"readers", "writers", "reviewers"}
+               or not isinstance(value, list) or any(not isinstance(v, str) for v in value)}
+        if bad:
+            details = "" if authority else ", ".join(sorted(bad))
+            yield "invalid_edge_access_policy", f"{label} has invalid access field(s): {details}"
+
+
+def _event_issues(event, *, authority=False):
+    label = f"edge lifecycle event '{event.id}'"
+    yield from _edge_envelope_issues(event, _EVENT_FIELDS, "edge_event", label, "evidence", authority=authority)
+    if not event.edge_ref:
+        yield "missing_edge_event_target", f"{label} requires field 'edge'"
+    if event.action not in EDGE_LIFECYCLE_ACTIONS:
+        yield "invalid_edge_event_action", f"{label} action must be one of {', '.join(sorted(EDGE_LIFECYCLE_ACTIONS))}"
+    if not event.event_at:
+        yield "missing_edge_event_at", f"{label} requires event_at"
+    else:
+        try:
+            _dt.datetime.fromisoformat(event.event_at.replace("Z", "+00:00"))
+        except ValueError:
+            yield "invalid_edge_event_at", f"{label} event_at must be ISO-8601"
+    if event.action == "supersede" and not event.replacement_ref:
+        yield "missing_edge_replacement", f"{label} supersede requires replacement"
+    if event.status != "active":
+        yield "inactive_edge_event", f"{label} is not active and has no effect"
 
 
 ReviewableSource = Union[Declaration, ExplicitEdge, EdgeLifecycleEvent]
@@ -390,7 +453,7 @@ class Workspace:
         )
         for path in path_list:
             if os.path.isdir(path):
-                for root, dirs, names in os.walk(path):
+                for root, dirs, names in source_directories(path, parallel_reads=os.name == "nt"):
                     dirs[:] = sorted(dirs)
                     for name in sorted(names):
                         if name.endswith(".mem"):
@@ -419,24 +482,13 @@ class Workspace:
                             module_statements=module_statements,
                             type_descriptor=self.registry.resolve(raw.kind))
             )
-        for raw in doc.explicit_edges:
-            self.explicit_edges.append(ExplicitEdge(
-                name=raw.name,
-                fields=raw.fields,
-                file=raw.file,
-                line=raw.line,
-                module=raw.module,
-                source_kind=raw.kind,
-            ))
-        for raw in doc.edge_events:
-            self.edge_events.append(EdgeLifecycleEvent(
-                name=raw.name,
-                fields=raw.fields,
-                file=raw.file,
-                line=raw.line,
-                module=raw.module,
-                source_kind=raw.kind,
-            ))
+        for raw_items, target, source_type in (
+            (doc.explicit_edges, self.explicit_edges, ExplicitEdge),
+            (doc.edge_events, self.edge_events, EdgeLifecycleEvent),
+        ):
+            for raw in raw_items:
+                target.append(source_type(raw.name, raw.fields, raw.file, raw.line,
+                                          raw.module, source_kind=raw.kind))
 
     # ---- lookups ----
 
@@ -447,12 +499,7 @@ class Workspace:
         return None
 
     def edge_by_id(self, edge_id: str) -> Optional[ExplicitEdge]:
-        reference = str(edge_id or "")
-        canonical = (
-            reference
-            if reference.startswith("relation_edge:")
-            else f"relation_edge:{reference.split(':', 1)[-1]}"
-        )
+        canonical = _edge_lookup_id(edge_id)
         matches = [item for item in self.explicit_edges if item.id == canonical]
         return matches[0] if len(matches) == 1 else None
 
@@ -463,11 +510,8 @@ class Workspace:
         return [d for d in self.declarations if d.runtime_role == "symbol"]
 
     def known_names(self) -> set:
-        names = set()
-        for d in self.declarations:
-            names.add(d.name)
-            names.add(d.id)
-        return names
+        return {name for declaration in self.declarations
+                for name in (declaration.name, declaration.id)}
 
     def known_symbols(self) -> set:
         """Symbol names plus their canonical names."""
@@ -504,6 +548,5 @@ class Workspace:
         """
         out = set()
         for d in self.declarations:
-            for target in d.relations().get("supersedes", []):
-                out.add(target)
+            out.update(d.relations().get("supersedes", []))
         return out

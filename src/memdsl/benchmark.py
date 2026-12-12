@@ -8,8 +8,8 @@ from dataclasses import dataclass
 from typing import Dict, Iterable, List
 
 from memdsl.authority import current_declarations
+from memdsl.compiler import WorkspaceInput, ensure_compiled
 from memdsl.compliance import check_compliance
-from memdsl.model import Workspace
 from memdsl.query import build_evidence_pack
 
 
@@ -80,7 +80,7 @@ def _terms(text: str) -> set:
     return set(_WORD_RE.findall(text.lower()))
 
 
-def _flat_context_prediction(ws: Workspace, case: ComplianceCase) -> dict:
+def _flat_context_prediction(ws: WorkspaceInput, case: ComplianceCase) -> dict:
     query_terms = _terms(case.task + " " + case.candidate)
     ids = []
     for decl in current_declarations(ws):
@@ -88,35 +88,29 @@ def _flat_context_prediction(ws: Workspace, case: ComplianceCase) -> dict:
             continue
         if query_terms & _terms(decl.searchable_text()):
             ids.append(decl.id)
+    return _retrieval_prediction(sorted(ids))
+
+
+def _retrieval_prediction(ids):
+    """Retrieval can flag constraints for review but cannot execute their guards."""
     return {
         "verdict": "needs_review" if ids else "allow",
-        "applicable_must": sorted(ids),
+        "applicable_must": ids,
         "violations": [],
         "exceptions_applied": [],
     }
 
 
-def _prediction(ws: Workspace, case: ComplianceCase, mode: str) -> dict:
+def _prediction(ws: WorkspaceInput, case: ComplianceCase, mode: str) -> dict:
     if mode == "no_memory":
-        return {
-            "verdict": "allow",
-            "applicable_must": [],
-            "violations": [],
-            "exceptions_applied": [],
-        }
+        return _retrieval_prediction([])
     if mode == "flat_context":
         return _flat_context_prediction(ws, case)
     if mode == "evidence_pack":
         evidence = build_evidence_pack(
             ws, case.task + "\n" + case.candidate,
             subject=case.subject or None, limit=100)
-        ids = [d.id for d in evidence.must]
-        return {
-            "verdict": "needs_review" if ids else "allow",
-            "applicable_must": ids,
-            "violations": [],
-            "exceptions_applied": [],
-        }
+        return _retrieval_prediction([d.id for d in evidence.must])
     if mode == "compliance_gate":
         pack = check_compliance(
             ws, case.task, case.candidate,
@@ -147,6 +141,7 @@ def _summarize(rows: Iterable[dict]) -> dict:
     valid_citations = sum(
         len(set(row["violations"]) & set(row["applicable_must"]))
         for row in items)
+    recall = round(constraint_hits / expected_constraints, 4) if expected_constraints else 1.0
     return {
         "cases": total,
         "verdict_accuracy": round(
@@ -159,24 +154,23 @@ def _summarize(rows: Iterable[dict]) -> dict:
             sum(
                 row["expected_verdict"] != "block" and row["verdict"] == "block"
                 for row in items) / expected_nonblocks, 4) if expected_nonblocks else 0.0,
-        "constraint_recall": round(
-            constraint_hits / expected_constraints, 4) if expected_constraints else 1.0,
+        "constraint_recall": recall,
         # v0.4 compatibility
-        "boundary_recall": round(
-            constraint_hits / expected_constraints, 4) if expected_constraints else 1.0,
+        "boundary_recall": recall,
         "citation_accuracy": round(
             valid_citations / citations, 4) if citations else 1.0,
     }
 
 
 def run_compliance_benchmark(
-    ws: Workspace, cases: Iterable[ComplianceCase]) -> dict:
+    ws: WorkspaceInput, cases: Iterable[ComplianceCase]) -> dict:
     case_list = list(cases)
+    compiled = ensure_compiled(ws)
     mode_payloads: Dict[str, dict] = {}
     for mode in MODES:
         rows = []
         for case in case_list:
-            predicted = _prediction(ws, case, mode)
+            predicted = _prediction(compiled, case, mode)
             row = {
                 "id": case.id,
                 "expected_verdict": case.expected_verdict,

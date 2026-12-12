@@ -876,9 +876,16 @@ rechecks the daily limit under the review lock. The automatic target must be a
 non-symlink `.mem` file inside the primary workspace root and outside
 `.memdsl`. Automatic approval never uses `force`.
 
-Approval atomically updates the target source, appends an audit event, and
-updates proposal state. Locks and idempotent markers make interrupted approval
-safe to retry. `audit_entries(strict=True)` raises `AuditLogError` on a
+Approval records the intended target and audit fields in the pending proposal,
+atomically replaces the target source, appends a decision, and writes final
+proposal state. A retry after source replacement locates the original marked
+block and preserves its reviewer and decision even if another caller attempts
+rejection or supplies a different target. An interrupted older approval
+without a recorded target or audit event requires its original target.
+Approval validates the eventual audit fields before the source replacement.
+Additional metadata is JSON data; keys such as `strict` may be supplied
+without changing the ledger reader's mode.
+`audit_entries(strict=True)` raises `AuditLogError` on a
 malformed line; corrupted audit cannot silently undercount quota or quality
 statistics.
 

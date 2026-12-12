@@ -12,13 +12,17 @@ import json
 import os
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from memdsl._wire import (
+    clip_text as _clip, digest_json as _digest_json,
+    fitting_prefix, json_size as _json_bytes,
+)
 from memdsl.compliance import (
     applicable_constraints_from,
     check_compliance,
 )
-from memdsl.model import Declaration
+from memdsl.model import _declaration_fields, Declaration
 from memdsl.query import build_resolved_evidence_pack
-from memdsl.view import ResolvedView
+from memdsl.view import ResolvedView, _declaration_sort_key
 
 
 QUERY_SCHEMA = "memdsl.query.v2"
@@ -125,22 +129,16 @@ def build_resolved_list(
     source = list(view.authoritative)
     if include_provisional:
         source.extend(view.provisional)
-    declarations = sorted(
-        (
-            item for item in source
-            if not requested_type or item.kind == requested_type
-            if not requested_subject or item.subject == requested_subject
-        ),
-        key=_declaration_sort_key,
-    )
-    quarantined = sorted(
-        (
-            item for item in view.quarantined
-            if not requested_type or item.kind == requested_type
-            if not requested_subject or item.subject == requested_subject
-        ),
-        key=_declaration_sort_key,
-    )
+    def filtered(items):
+        return sorted(
+            (item for item in items
+             if not requested_type or item.kind == requested_type
+             if not requested_subject or item.subject == requested_subject),
+            key=_declaration_sort_key,
+        )
+
+    declarations = filtered(source)
+    quarantined = filtered(view.quarantined)
     request_hash = _digest_json({
         "schema_version": schema_version,
         "view_id": view.view_id,
@@ -149,14 +147,14 @@ def build_resolved_list(
         "include_provisional": include_provisional,
         "include_quarantined_metadata": include_quarantined_metadata,
     })
+    cursor_context = {
+        "v": READ_CURSOR_VERSION,
+        "source_fingerprint": view.context.source_fingerprint,
+        "view_id": view.view_id, "request_hash": request_hash,
+    }
     offset = 0
     if cursor:
-        offset = _decode_cursor(
-            cursor,
-            source_fingerprint=view.context.source_fingerprint,
-            view_id=view.view_id,
-            request_hash=request_hash,
-        )
+        offset = _decode_cursor(cursor, cursor_context)
         if offset > len(declarations):
             raise ResolvedCursorError(
                 "invalid_cursor", "cursor offset exceeds available declarations")
@@ -166,6 +164,8 @@ def build_resolved_list(
         and any(item.subject == requested_subject for item in view.unauthorized)
         and not declarations
     )
+
+    envelope = view.envelope(include_diagnostics=False)
 
     def payload_for(selected: Sequence[dict]) -> dict:
         next_offset = offset + len(selected)
@@ -182,7 +182,7 @@ def build_resolved_list(
             "ok": status not in {"unauthorized"},
             "schema_version": schema_version,
             "status": status,
-            "view": view.envelope(include_diagnostics=False),
+            "view": envelope,
             "filters": {
                 "type": requested_type or None,
                 "subject": requested_subject or None,
@@ -191,14 +191,7 @@ def build_resolved_list(
             "available_items": len(declarations),
             "items": list(selected),
             "truncated": has_more,
-            "next_cursor": (
-                _encode_cursor(
-                    source_fingerprint=view.context.source_fingerprint,
-                    view_id=view.view_id,
-                    request_hash=request_hash,
-                    offset=next_offset,
-                ) if has_more else None
-            ),
+            "next_cursor": _encode_cursor(cursor_context, next_offset) if has_more else None,
             "completeness": (
                 "blocked" if unauthorized else
                 "partial" if has_more else "complete"),
@@ -209,26 +202,26 @@ def build_resolved_list(
             ],
         }
         if include_quarantined_metadata and not unauthorized:
-            payload["quarantined_matches"] = [
-                {"id": item.id, "reasons": list(view.reasons_for(item))}
-                for item in quarantined[:20]
-            ]
-            payload["quarantined_matches_truncated"] = len(quarantined) > 20
+            payload.update(view._quarantine_preview(quarantined, "quarantined_matches"))
         return payload
 
-    selected = []
-    for declaration in declarations[offset: offset + page_limit]:
-        item = _list_item(view, declaration)
-        if _json_bytes(payload_for(selected + [item])) > byte_limit:
-            break
-        selected.append(item)
+    # The final page has no cursor. It may fit even when a shorter partial
+    # page would exceed the byte limit because of its continuation metadata.
+    page = [_list_item(view, item) for item in declarations[offset:offset + page_limit]]
+    if offset + len(page) == len(declarations):
+        complete = payload_for(page)
+        if _json_bytes(complete) <= byte_limit:
+            return complete
+        page = page[:-1]
+    selected = fitting_prefix(
+        page, lambda items: _json_bytes(payload_for(items)) <= byte_limit)
+    if not selected and offset < len(declarations):
+        return _budget_limited(schema_version, view, byte_limit)
     result = payload_for(selected)
     if _json_bytes(result) > byte_limit:
         result.pop("quarantined_matches", None)
         result.pop("quarantined_matches_truncated", None)
-    if _json_bytes(result) > byte_limit:
-        return _budget_limited(schema_version, view, byte_limit)
-    return result
+    return _fit_or_budget(result, schema_version, view, byte_limit)
 
 
 def build_resolved_explain(
@@ -270,48 +263,32 @@ def build_resolved_explain(
             byte_limit,
         )
     lane = view.lane_for(declaration)
-    if lane == "quarantined":
+    if lane in {"quarantined", "excluded"}:
+        quarantined = lane == "quarantined"
         payload = {
             "ok": False,
             "schema_version": schema_version,
-            "status": "quarantined",
+            "status": lane,
             "view": view.envelope(include_diagnostics=False),
             "id": declaration.id,
             "reasons": list(view.reasons_for(declaration)),
-            "completeness": "blocked",
+            "completeness": "blocked" if quarantined else "complete",
             "next_actions": [
                 "Run lint, edit source, or submit a repair proposal; quarantined "
-                "content is not served as authority."
+                "content is not served as authority." if quarantined else
+                "Inspect lint/source history through the repair lane."
             ],
-        }
-        return _fit_or_budget(payload, schema_version, view, byte_limit)
-    if lane == "excluded":
-        payload = {
-            "ok": False,
-            "schema_version": schema_version,
-            "status": "excluded",
-            "view": view.envelope(include_diagnostics=False),
-            "id": declaration.id,
-            "reasons": list(view.reasons_for(declaration)),
-            "completeness": "complete",
-            "next_actions": ["Inspect lint/source history through the repair lane."],
         }
         return _fit_or_budget(payload, schema_version, view, byte_limit)
 
     serviceable = {
         item.id for item in tuple(view.authoritative) + tuple(view.provisional)}
-    outgoing = [
-        _edge_item(edge)
-        for edge in view.compiled.outgoing.get(declaration.id, ())
-        if edge.status == "resolved"
-        if edge.target_id in serviceable
-    ]
-    incoming = [
-        _edge_item(edge)
-        for edge in view.compiled.incoming.get(declaration.id, ())
-        if edge.status == "resolved"
-        if edge.source_id in serviceable
-    ]
+    def relations(edges, other):
+        return [_edge_item(edge) for edge in edges.get(declaration.id, ())
+                if edge.status == "resolved" and getattr(edge, other) in serviceable]
+
+    outgoing = relations(view.compiled.outgoing, "target_id")
+    incoming = relations(view.compiled.incoming, "source_id")
     payload = {
         "ok": True,
         "schema_version": schema_version,
@@ -363,32 +340,17 @@ def build_resolved_check(
             "Blocking compiler diagnostics make authoritative constraint "
             "evaluation incomplete.")
 
-    unauthorized_constraints = applicable_constraints_from(
-        [
-            item for item in view.unauthorized
-            if item.runtime_role == "constraint" and item.status == "active"
-        ],
-        task_text,
-        candidate_text,
-        subject=subject,
-        scope=scope,
-    )
-    if unauthorized_constraints:
+    def applicable(declarations):
+        return applicable_constraints_from(
+            declarations, task_text, candidate_text, subject=subject, scope=scope)
+
+    if applicable(view.unauthorized):
         return _check_blocked(
             schema_version, "unauthorized", view, byte_limit,
             "At least one potentially applicable constraint is not readable in "
             "this trusted-principal context; no id or count is disclosed.")
 
-    quarantined_constraints = applicable_constraints_from(
-        [
-            item for item in view.quarantined
-            if item.runtime_role == "constraint" and item.status == "active"
-        ],
-        task_text,
-        candidate_text,
-        subject=subject,
-        scope=scope,
-    )
+    quarantined_constraints = applicable(view.quarantined)
     if quarantined_constraints:
         payload = _check_blocked(
             schema_version, "quarantined", view, byte_limit,
@@ -481,10 +443,18 @@ def _fit_query_payload(payload: dict, byte_limit: int) -> dict:
         return payload
     for lane in ("provisional", "context", "should"):
         items = pack.get(lane)
-        while isinstance(items, list) and items and _json_bytes(payload) > byte_limit:
-            items.pop()
-    if _json_bytes(payload) <= byte_limit:
-        return payload
+        if not isinstance(items, list) or not items:
+            continue
+        original = items[:]
+        items.clear()
+        if _json_bytes(payload) <= byte_limit:
+            # Each additional item strictly increases canonical JSON size.
+            def fits(prefix):
+                items[:] = prefix
+                return _json_bytes(payload) <= byte_limit
+
+            items[:] = fitting_prefix(original, fits)
+            return payload
     schema_version = payload.get("schema_version", QUERY_SCHEMA)
     view = payload.get("view", {})
     return {
@@ -502,38 +472,26 @@ def _fit_query_payload(payload: dict, byte_limit: int) -> dict:
 
 
 def _strip_evidence(payload: dict) -> None:
-    for lane in ("must", "should", "context", "provisional"):
-        for item in payload.get(lane, []) if isinstance(payload, dict) else []:
-            if isinstance(item, dict):
-                item.pop("evidence", None)
-    for lane in ("applicable_must", "applicable_constraints"):
-        for item in payload.get(lane, []) if isinstance(payload, dict) else []:
+    if not isinstance(payload, dict):
+        return
+    for lane in ("must", "should", "context", "provisional", "applicable_must", "applicable_constraints"):
+        for item in payload.get(lane, []):
             if isinstance(item, dict):
                 item.pop("evidence", None)
 
 
 def _sanitize_paths(payload: dict) -> None:
     for value in payload.values():
-        if isinstance(value, dict):
-            if "file" in value and isinstance(value["file"], str):
-                value["file"] = os.path.basename(value["file"])
-            _sanitize_paths(value)
-        elif isinstance(value, list):
-            for item in value:
-                if isinstance(item, dict):
-                    if "file" in item and isinstance(item["file"], str):
-                        item["file"] = os.path.basename(item["file"])
-                    _sanitize_paths(item)
+        for item in value if isinstance(value, list) else (value,):
+            if isinstance(item, dict):
+                if isinstance(item.get("file"), str):
+                    item["file"] = os.path.basename(item["file"])
+                _sanitize_paths(item)
 
 
 def _list_item(view: ResolvedView, declaration: Declaration) -> dict:
     return {
-        "id": declaration.id,
-        "type": declaration.kind,
-        "runtime_role": declaration.runtime_role,
-        "subject": declaration.subject,
-        "scope": declaration.scope,
-        "status": declaration.status,
+        **_declaration_fields(declaration, "id", "type", "runtime_role", "subject", "scope", "status"),
         "classification": view.lane_for(declaration),
         "claim": _clip(declaration.claim_text, 200),
         "has_evidence": bool(declaration.evidence),
@@ -542,18 +500,8 @@ def _list_item(view: ResolvedView, declaration: Declaration) -> dict:
 
 def _declaration_payload(declaration: Declaration) -> dict:
     payload = {
-        "id": declaration.id,
-        "type": declaration.kind,
-        "runtime_role": declaration.runtime_role,
-        "capabilities": sorted(declaration.capabilities),
-        "name": declaration.name,
-        "module": declaration.module,
-        "status": declaration.status,
-        "subject": declaration.subject,
-        "scope": declaration.scope,
-        "confidence": declaration.confidence,
-        "lifecycle": declaration.lifecycle,
-        "claim": declaration.claim_text,
+        **_declaration_fields(declaration, "id", "type", "runtime_role", "capabilities", "name",
+                              "module", "status", "subject", "scope", "confidence", "lifecycle", "claim"),
         "relations": declaration.relations(),
         "fields": {
             key: value for key, value in declaration.fields.items()
@@ -629,32 +577,14 @@ def _fit_or_budget(
     return _budget_limited(schema_version, view, byte_limit)
 
 
-def _encode_cursor(
-    *,
-    source_fingerprint: str,
-    view_id: str,
-    request_hash: str,
-    offset: int,
-) -> str:
-    payload = {
-        "v": READ_CURSOR_VERSION,
-        "source_fingerprint": source_fingerprint,
-        "view_id": view_id,
-        "request_hash": request_hash,
-        "offset": offset,
-    }
+def _encode_cursor(context: dict, offset: int) -> str:
+    payload = {**context, "offset": offset}
     raw = json.dumps(
         payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
-def _decode_cursor(
-    token: str,
-    *,
-    source_fingerprint: str,
-    view_id: str,
-    request_hash: str,
-) -> int:
+def _decode_cursor(token: str, context: dict) -> int:
     try:
         padding = "=" * (-len(token) % 4)
         payload = json.loads(base64.urlsafe_b64decode(token + padding))
@@ -662,13 +592,13 @@ def _decode_cursor(
         raise ResolvedCursorError("invalid_cursor", "cursor is not valid") from exc
     if not isinstance(payload, dict):
         raise ResolvedCursorError("invalid_cursor", "cursor is not an object")
-    if payload.get("v") != READ_CURSOR_VERSION:
+    if payload.get("v") != context["v"]:
         raise ResolvedCursorError("invalid_cursor", "cursor version is unsupported")
-    if payload.get("source_fingerprint") != source_fingerprint:
+    if payload.get("source_fingerprint") != context["source_fingerprint"]:
         raise ResolvedCursorError("cursor_stale", "Source changed since first page")
-    if payload.get("view_id") != view_id:
+    if payload.get("view_id") != context["view_id"]:
         raise ResolvedCursorError("cursor_stale", "ResolvedView changed since first page")
-    if payload.get("request_hash") != request_hash:
+    if payload.get("request_hash") != context["request_hash"]:
         raise ResolvedCursorError("cursor_mismatch", "cursor belongs to another request")
     offset = payload.get("offset")
     if not isinstance(offset, int) or offset < 0:
@@ -683,24 +613,3 @@ def _validated_bytes(value: int) -> int:
             f"max_bytes must be between {MIN_READ_MAX_BYTES} and "
             f"{MAX_READ_MAX_BYTES}")
     return parsed
-
-
-def _clip(text: str, max_chars: int) -> str:
-    return text if len(text) <= max_chars else text[: max_chars - 1] + "…"
-
-
-def _declaration_sort_key(item: Declaration) -> tuple:
-    return (item.id, item.file, item.line)
-
-
-def _json_bytes(payload: object) -> int:
-    return len(json.dumps(
-        payload, ensure_ascii=False, sort_keys=True,
-        separators=(",", ":")).encode("utf-8"))
-
-
-def _digest_json(payload: object) -> str:
-    raw = json.dumps(
-        payload, ensure_ascii=False, sort_keys=True,
-        separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()

@@ -10,13 +10,15 @@ from __future__ import annotations
 
 import datetime as _dt
 import hashlib
-import json
 import os
 from dataclasses import dataclass, field
+from functools import cached_property
+from itertools import chain
 from types import MappingProxyType
 from typing import FrozenSet, Mapping, Optional, Sequence, Tuple
 
-from memdsl.authority import current_declarations
+from memdsl._wire import _diagnostic_values, digest_json
+from memdsl.authority import _is_current, authoritative_superseded_ids
 from memdsl.compiler import (
     CompilationDiagnostic,
     CompiledWorkspace,
@@ -41,6 +43,10 @@ class DiagnosticEnforcement:
         return self.strict if mode == "strict" else self.quarantine
 
 
+def _same_enforcement(scope, *codes):
+    return {code: DiagnosticEnforcement(scope, scope) for code in codes}
+
+
 # Stable Phase 5 enforcement table.  ``declaration`` isolates the diagnostic
 # owner, ``file`` isolates declarations whose lexical module/use context is
 # uncertain, ``family_sources`` isolates fork successors, ``family`` isolates
@@ -49,41 +55,18 @@ ENFORCEMENT_TABLE = MappingProxyType({
     "duplicate_declaration_id": DiagnosticEnforcement("workspace", "workspace"),
     "revision_cycle": DiagnosticEnforcement("family", "family"),
     "supersedes_fork": DiagnosticEnforcement("family_sources", "family"),
-    "ambiguous_use_target": DiagnosticEnforcement("file", "file"),
-    "unresolved_use_target": DiagnosticEnforcement("file", "file"),
-    "unsupported_use_wildcard": DiagnosticEnforcement("file", "file"),
-    "multiple_module_statements": DiagnosticEnforcement("file", "file"),
-    "visibility_violation": DiagnosticEnforcement("declaration", "declaration"),
-    "unresolved_symbol": DiagnosticEnforcement("declaration", "declaration"),
-    "ambiguous_relation_target": DiagnosticEnforcement(
-        "declaration", "declaration"),
-    "relation_target_kind_mismatch": DiagnosticEnforcement(
-        "declaration", "declaration"),
-    "unknown_relation": DiagnosticEnforcement("declaration", "declaration"),
-    "invalid_dialect_mapping": DiagnosticEnforcement(
-        "declaration", "declaration"),
-    "unsupported_dialect_polarity": DiagnosticEnforcement(
-        "declaration", "declaration"),
-    "ambiguous_dialect_mapping": DiagnosticEnforcement(
-        "declaration", "declaration"),
-    "unknown_memory_type": DiagnosticEnforcement("declaration", "declaration"),
-    "missing_evidence": DiagnosticEnforcement("declaration", "declaration"),
-    "missing_required_field": DiagnosticEnforcement(
-        "declaration", "declaration"),
-    "unknown_type_field": DiagnosticEnforcement("declaration", "declaration"),
-    "unsupported_type_capability": DiagnosticEnforcement(
-        "declaration", "declaration"),
-    "invalid_guard": DiagnosticEnforcement("declaration", "declaration"),
-    "invalid_guard_regex": DiagnosticEnforcement(
-        "declaration", "declaration"),
-    "unknown_guard_field": DiagnosticEnforcement(
-        "declaration", "declaration"),
-    "invalid_access_policy": DiagnosticEnforcement(
-        "declaration", "declaration"),
-    "unknown_access_policy_field": DiagnosticEnforcement(
-        "declaration", "declaration"),
-    "invalid_lifecycle_date": DiagnosticEnforcement(
-        "declaration", "declaration"),
+    **_same_enforcement(
+        "file", "ambiguous_use_target", "unresolved_use_target", "unsupported_use_wildcard",
+        "multiple_module_statements",
+    ),
+    **_same_enforcement(
+        "declaration", "visibility_violation", "unresolved_symbol", "ambiguous_relation_target",
+        "relation_target_kind_mismatch", "unknown_relation", "invalid_dialect_mapping",
+        "unsupported_dialect_polarity", "ambiguous_dialect_mapping", "unknown_memory_type",
+        "missing_evidence", "missing_required_field", "unknown_type_field", "unsupported_type_capability",
+        "invalid_guard", "invalid_guard_regex", "unknown_guard_field", "invalid_access_policy",
+        "unknown_access_policy_field", "invalid_lifecycle_date",
+    ),
 })
 
 
@@ -137,6 +120,7 @@ class ResolvedView:
         default=(), repr=False, compare=False)
     compiled: Optional[CompiledWorkspace] = field(
         default=None, repr=False, compare=False)
+    _owned_snapshot: bool = field(default=False, repr=False, compare=False)
 
     @property
     def enforcement_active(self) -> bool:
@@ -164,12 +148,39 @@ class ResolvedView:
             })
         return metadata
 
+    @cached_property
+    def _lane_by_object(self):
+        return MappingProxyType({
+            id(item): lane
+            for lane in ("quarantined", "provisional", "authoritative")
+            for item in getattr(self, lane)
+        })
+
     def lane_for(self, declaration: Declaration) -> str:
-        object_id = id(declaration)
-        for lane in ("authoritative", "provisional", "quarantined", "excluded"):
-            if any(id(item) == object_id for item in getattr(self, lane)):
-                return lane
-        return "excluded"
+        return self._lane_by_object.get(id(declaration), "excluded")
+
+    @cached_property
+    def _searchable(self):
+        return tuple(item for item in self.compiled.searchable_declarations
+                     if self.lane_for(item) in {"authoritative", "provisional"})
+
+    def _live_constraints(self):
+        return (item for item in chain(self.authoritative, self.provisional)
+                if item.runtime_role == "constraint" and item.status == "active")
+
+    @cached_property
+    def _snapshot_constraints(self):
+        return tuple(self._live_constraints())
+
+    @cached_property
+    def _snapshot_suggestion_vocabulary(self):
+        from memdsl.query import _suggestion_vocabulary
+        return _suggestion_vocabulary(self, self.enforcement_active)
+
+    @cached_property
+    def _snapshot_aliases(self):
+        from memdsl.query import _active_alias_map
+        return _active_alias_map(self.compiled, self, self.enforcement_active)
 
     def reasons_for(self, declaration: Declaration) -> Tuple[str, ...]:
         return (
@@ -187,6 +198,12 @@ class ResolvedView:
             "excluded": sum(
                 1 for item in self.excluded if id(item) not in unauthorized),
             "served": len(self.authoritative) + len(self.provisional),
+        }
+
+    def _quarantine_preview(self, items, field="quarantined"):
+        return {
+            field: [{"id": item.id, "reasons": list(self.reasons_for(item))} for item in items[:20]],
+            field + "_truncated": len(items) > 20,
         }
 
     def envelope(
@@ -226,34 +243,51 @@ class ResolvedView:
         unauthorized = {id(item) for item in self.unauthorized}
         if self.compiled is None:
             return self.diagnostics
-        visible = []
-        for diagnostic in self.diagnostics:
-            if unauthorized:
-                owned = (
-                    tuple(self.compiled.occurrences_by_id.get(
-                        diagnostic.decl_id, ()))
-                    if diagnostic.decl_id else ()
-                )
-                if owned and all(id(item) in unauthorized for item in owned):
-                    continue
-                file_items = tuple(
-                    item for item in self.compiled.declarations
-                    if item.file == diagnostic.file)
-                if not owned and file_items and all(
-                        id(item) in unauthorized for item in file_items):
-                    continue
-            visible.append(diagnostic)
+        visible = self.diagnostics
+        if unauthorized:
+            private_files = {item.file for item in self.compiled.declarations if id(item) in unauthorized}
+            private_files.difference_update(item.file for item in self.compiled.declarations if id(item) not in unauthorized)
+
+            def is_visible(diagnostic):
+                owned = self.compiled.occurrences_by_id.get(diagnostic.decl_id) if diagnostic.decl_id else None
+                if owned:
+                    return any(id(item) not in unauthorized for item in owned)
+                return diagnostic.file not in private_files
+
+            visible = tuple(filter(is_visible, visible))
         if self.compiled.workspace.explicit_edges_enabled:
-            visible_edge_ids = _readable_explicit_diagnostic_ids(self)
-            visible = [
-                diagnostic for diagnostic in visible
-                if (
-                    not str(diagnostic.decl_id or "").startswith((
-                        "relation_edge:", "relation_edge_event:"))
-                    or str(diagnostic.decl_id) in visible_edge_ids
-                )
-            ]
+            readable = _readable_explicit_diagnostic_ids(self)
+            visible = (item for item in visible if
+                       not str(item.decl_id or "").startswith(("relation_edge:", "relation_edge_event:"))
+                       or str(item.decl_id) in readable)
         return tuple(visible)
+
+
+def _bound_source_view(source):
+    """Return the compiled workspace and the view that supplies its read context."""
+    if isinstance(source, ResolvedView):
+        if source.compiled is None:
+            raise ValueError("ResolvedView is not bound to a compiled workspace")
+        return source.compiled, source
+    compiled = ensure_compiled(source)
+    return compiled, resolve_view(compiled)
+
+
+def _default_context(compiled: CompiledWorkspace) -> ViewContext:
+    mode = compiled.enforcement_mode
+    compatibility = "v0.6"
+    if mode in {"quarantine", "strict"}:
+        compatibility = compiled.workspace_schema_version
+        if compatibility == "memdsl.workspace.v2":
+            compatibility = "workspace.v2"
+    else:
+        mode = "report"
+    return ViewContext(
+        source_fingerprint=compiled.source_fingerprint,
+        as_of=_dt.date.today(),
+        compatibility_mode=compatibility,
+        enforcement_mode=mode,
+    )
 
 
 def resolve_view(
@@ -262,23 +296,7 @@ def resolve_view(
 ) -> ResolvedView:
     """Resolve a report-compatible or explicitly enforced workspace view."""
     compiled = ensure_compiled(source)
-    configured = compiled.enforcement_mode
-    if context is None:
-        mode = configured if configured in {"quarantine", "strict"} else "report"
-        context = ViewContext(
-            source_fingerprint=compiled.source_fingerprint,
-            as_of=_dt.date.today(),
-            compatibility_mode=(
-                "workspace.v2"
-                if (
-                    mode in {"quarantine", "strict"}
-                    and compiled.workspace_schema_version == "memdsl.workspace.v2"
-                )
-                else compiled.workspace_schema_version
-                if mode in {"quarantine", "strict"}
-                else "v0.6"),
-            enforcement_mode=mode,
-        )
+    context = context or _default_context(compiled)
     if context.source_fingerprint != compiled.source_fingerprint:
         raise ValueError("ViewContext source_fingerprint does not match workspace")
     if context.enforcement_mode not in {"report", "quarantine", "strict"}:
@@ -318,15 +336,16 @@ def diagnostic_summary(diagnostics: Sequence[object]) -> dict:
 
 
 def _report_view(compiled: CompiledWorkspace, context: ViewContext) -> ResolvedView:
-    current = tuple(current_declarations(compiled))
-    current_objects = {id(declaration) for declaration in current}
-    authoritative = tuple(
-        declaration for declaration in current if declaration.status == "active")
-    provisional = tuple(
-        declaration for declaration in current if declaration.status != "active")
-    excluded = tuple(
-        declaration for declaration in compiled.declarations
-        if id(declaration) not in current_objects)
+    superseded = authoritative_superseded_ids(compiled)
+    authoritative, provisional, excluded = [], [], []
+    for declaration in compiled.declarations:
+        status = declaration.status
+        if not _is_current(declaration, status, superseded):
+            excluded.append(declaration)
+        elif status == "active":
+            authoritative.append(declaration)
+        else:
+            provisional.append(declaration)
     diagnostics = (
         _all_diagnostics(compiled, context)
         if compiled.workspace.explicit_edges_enabled else
@@ -335,10 +354,10 @@ def _report_view(compiled: CompiledWorkspace, context: ViewContext) -> ResolvedV
     return ResolvedView(
         view_id=_view_id(context),
         context=context,
-        authoritative=authoritative,
-        provisional=provisional,
+        authoritative=tuple(authoritative),
+        provisional=tuple(provisional),
         quarantined=(),
-        excluded=excluded,
+        excluded=tuple(excluded),
         diagnostics=diagnostics,
         compiled=compiled,
     )
@@ -355,87 +374,58 @@ def _enforced_view(
     quarantined_objects, reasons, blocking = _quarantine_objects(
         compiled, diagnostics, context.enforcement_mode)
 
-    ordered = tuple(sorted(compiled.declarations, key=_declaration_sort_key))
-    if blocking:
-        quarantined = tuple(
-            item for item in ordered if id(item) not in unauthorized_objects)
-        blocked_reasons = tuple(sorted({item.code for item in blocking}))
-        reason_map = {
-            id(item): tuple(
-                sorted(set(reasons.get(id(item), ())) | set(blocked_reasons)))
-            for item in quarantined
-        }
-        excluded_reasons = {
-            id(item): ("unauthorized",) for item in unauthorized}
-        return ResolvedView(
-            view_id=_view_id(context),
-            context=context,
-            authoritative=(),
-            provisional=(),
-            quarantined=quarantined,
-            excluded=unauthorized,
-            diagnostics=diagnostics,
-            status="compiler_error",
-            blocking_diagnostics=blocking,
-            quarantine_reasons=MappingProxyType(reason_map),
-            excluded_reasons=MappingProxyType(excluded_reasons),
-            unauthorized=unauthorized,
-            compiled=compiled,
-        )
-
-    superseded = set()
-    for edge in compiled.authoritative_supersedes:
-        source_declaration = compiled.resolved_by_id.get(edge.source_id)
-        if source_declaration is None:
-            continue
-        if id(source_declaration) in quarantined_objects:
-            continue
-        if id(source_declaration) in unauthorized_objects:
-            continue
-        if edge.target_id is not None:
-            superseded.add(edge.target_id)
-
-    authoritative = []
-    provisional = []
-    quarantined = []
-    excluded = []
+    ordered = sorted(compiled.declarations, key=_declaration_sort_key)
+    authoritative, provisional, quarantined, excluded = [], [], [], []
     excluded_reasons = {}
-    for declaration in ordered:
-        object_id = id(declaration)
-        if object_id in unauthorized_objects:
-            excluded.append(declaration)
-            excluded_reasons[object_id] = ("unauthorized",)
-        elif object_id in quarantined_objects:
-            quarantined.append(declaration)
-        elif declaration.status in EXCLUDED_STATUSES:
-            excluded.append(declaration)
-            excluded_reasons[object_id] = (
-                "lifecycle:" + declaration.status,)
-        elif _expired(declaration, context.as_of):
-            excluded.append(declaration)
-            excluded_reasons[object_id] = ("expired",)
-        elif declaration.id in superseded:
-            excluded.append(declaration)
-            excluded_reasons[object_id] = ("superseded",)
-        elif declaration.status == "active":
-            authoritative.append(declaration)
-        else:
-            provisional.append(declaration)
+    if blocking:
+        excluded_reasons = {id(item): ("unauthorized",) for item in unauthorized}
+        excluded.extend(unauthorized)
+        quarantined = [item for item in ordered if id(item) not in unauthorized_objects]
+        codes = {item.code for item in blocking}
+        reasons = {id(item): codes.union(reasons.get(id(item), ())) for item in quarantined}
+    else:
+        unavailable = quarantined_objects | unauthorized_objects
+        superseded = {
+            edge.target_id for edge in compiled.authoritative_supersedes
+            if edge.target_id is not None
+            and (source := compiled.resolved_by_id.get(edge.source_id)) is not None
+            and id(source) not in unavailable
+        }
+        for item in ordered:
+            key = id(item)
+            if key in unauthorized_objects:
+                excluded.append(item)
+                excluded_reasons[key] = ("unauthorized",)
+            elif key in quarantined_objects:
+                quarantined.append(item)
+            else:
+                reason = _exclusion_reason(item, context, superseded)
+                if reason:
+                    excluded.append(item)
+                    excluded_reasons[key] = (reason,)
+                elif item.status == "active":
+                    authoritative.append(item)
+                else:
+                    provisional.append(item)
 
     return ResolvedView(
-        view_id=_view_id(context),
-        context=context,
-        authoritative=tuple(authoritative),
-        provisional=tuple(provisional),
-        quarantined=tuple(quarantined),
-        excluded=tuple(excluded),
-        diagnostics=diagnostics,
-        quarantine_reasons=MappingProxyType({
-            key: tuple(sorted(value)) for key, value in reasons.items()}),
+        view_id=_view_id(context), context=context, compiled=compiled, diagnostics=diagnostics,
+        authoritative=tuple(authoritative), provisional=tuple(provisional),
+        quarantined=tuple(quarantined), excluded=tuple(excluded), unauthorized=unauthorized,
+        status="compiler_error" if blocking else "ok", blocking_diagnostics=blocking,
+        quarantine_reasons=MappingProxyType({key: tuple(sorted(value)) for key, value in reasons.items()}),
         excluded_reasons=MappingProxyType(excluded_reasons),
-        unauthorized=unauthorized,
-        compiled=compiled,
     )
+
+
+def _exclusion_reason(item, context, superseded):
+    if item.status in EXCLUDED_STATUSES:
+        return "lifecycle:" + item.status
+    if _expired(item, context.as_of):
+        return "expired"
+    if item.id in superseded:
+        return "superseded"
+    return None
 
 
 def _all_diagnostics(
@@ -460,12 +450,7 @@ def _all_diagnostics(
             compiler_item.related_ids if compiler_item is not None else ())
         policy = _policy_for(item.code, item.severity, item.decl_id)
         result.append(ViewDiagnostic(
-            code=item.code,
-            severity=item.severity,
-            message=item.message,
-            file=item.file,
-            line=item.line,
-            decl_id=item.decl_id,
+            *_diagnostic_values(item),
             related_ids=related_ids,
             enforcement_scope=policy.for_mode(context.enforcement_mode),
         ))
@@ -488,16 +473,13 @@ def _quarantine_objects(
             blocking.append(diagnostic)
             continue
         declarations = []
-        if scope == "declaration":
+        if scope in ("declaration", "family_sources"):
             declarations.extend(
                 compiled.occurrences_by_id.get(diagnostic.decl_id or "", ()))
         elif scope == "file":
             declarations.extend(
                 item for item in compiled.declarations
                 if item.file == diagnostic.file)
-        elif scope == "family_sources":
-            declarations.extend(
-                compiled.occurrences_by_id.get(diagnostic.decl_id or "", ()))
         elif scope == "family":
             family_ids = set(diagnostic.related_ids)
             if diagnostic.decl_id:
@@ -561,23 +543,12 @@ def _readable_explicit_diagnostic_ids(view: ResolvedView) -> set:
     for edge in compiled.explicit_edges:
         if not access_policy_readable(edge.access_policy, view.context):
             continue
-        endpoint_hidden = False
-        for endpoint_id in (edge.source_id, edge.target_id):
-            if endpoint_id is None:
-                continue
-            endpoint = compiled.resolved_by_id.get(endpoint_id)
-            if endpoint is not None and not _readable(endpoint, view.context):
-                endpoint_hidden = True
-                break
-        if not endpoint_hidden:
-            for candidate_id in edge.candidate_ids:
-                occurrences = compiled.occurrences_by_id.get(candidate_id, ())
-                if occurrences and any(
-                        not _readable(item, view.context)
-                        for item in occurrences):
-                    endpoint_hidden = True
-                    break
-        if endpoint_hidden:
+        endpoints = (compiled.resolved_by_id.get(key) for key in (edge.source_id, edge.target_id)
+                     if key is not None)
+        candidates = (item for key in edge.candidate_ids for item in compiled.occurrences_by_id.get(key, ()))
+        if any(item is not None and not _readable(item, view.context) for item in endpoints):
+            continue
+        if any(not _readable(item, view.context) for item in candidates):
             continue
         readable.add(edge.edge_id)
         readable.update(
@@ -591,19 +562,14 @@ def _expired(declaration: Declaration, as_of: _dt.date) -> bool:
     if value is None:
         return False
     try:
-        return _dt.date.fromisoformat(str(value)) < as_of
+        return _dt.date.fromisoformat(str(value).strip()) < as_of
     except ValueError:
         return False
 
 
 def _compiler_diagnostic(item: CompilationDiagnostic) -> ViewDiagnostic:
     return ViewDiagnostic(
-        code=item.code,
-        severity=item.severity,
-        message=item.message,
-        file=item.file,
-        line=item.line,
-        decl_id=item.decl_id,
+        *_diagnostic_values(item),
         related_ids=item.related_ids,
     )
 
@@ -684,10 +650,4 @@ def _view_id(context: ViewContext) -> str:
         "compatibility_mode": context.compatibility_mode,
         "enforcement_mode": context.enforcement_mode,
     }
-    encoded = json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    return digest_json(payload)

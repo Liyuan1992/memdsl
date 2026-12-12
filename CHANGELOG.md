@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Add host-confirmed activity selection and replay for compliance checks.
+  Hosts can inspect candidates and resolve ambiguous tasks before applying
+  deterministic rules. Existing lexical checks remain available.
+- Reuse compiled query data across reads and detect source changes even
+  when size and modification time are preserved.
+- Handle Unicode decimal file indices and literal file names in MCP
+  resources, including long indices with leading zeros.
+- Preserve the original approval decision and destination across retries
+  after an interrupted write. Limit source distributions to maintained
+  project inputs.
+- Use the persisted reject audit timestamp for proposal decision metadata, so
+  crossing a clock boundary or completing an interrupted write cannot produce
+  two different times for the same rejection. Existing audit history is unchanged.
+
 ## 0.9.2 - 2026-09-03
 
 - Add an official MCP Registry descriptor and a cross-platform UV-based MCPB

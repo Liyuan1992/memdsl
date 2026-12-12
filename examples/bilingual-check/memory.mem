@@ -1,0 +1,30 @@
+module fictional_studio
+
+boundary captions {
+  rule: "字幕交付。Caption deliveries."
+  scope: media
+  exceptions: [preview]
+  guard { require_any: ["校对", "proofread"] }
+  evidence { source: fixture quote: "Caption deliveries carry a proofreading mark." }
+}
+
+boundary ceramics {
+  rule: "陶瓷库存。Ceramics inventory."
+  scope: workshop
+  guard { deny_any: ["弃置", "discard"] }
+  evidence { source: fixture quote: "Retain the studio ceramics." }
+}
+
+boundary scenery {
+  rule: "布景采购。Scenery orders."
+  scope: stage
+  exceptions: [rehearsal]
+  evidence { source: fixture quote: "A person reviews scenery orders." }
+}
+
+boundary dormant {
+  rule: "颜料标签。Pigment labels."
+  scope: supplies
+  status: candidate
+  guard { deny_any: ["纸", "paper"] }
+}

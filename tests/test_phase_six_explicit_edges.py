@@ -324,6 +324,32 @@ def test_relation_registry_has_pilot_minimum_and_refines_is_extension_only(
     assert extension is not None and extension.stability == "experimental"
 
 
+@pytest.mark.parametrize("mode", ("report", "quarantine", "strict"))
+@pytest.mark.parametrize("copies", (1, 2, 3))
+def test_v3_status_summarizes_visible_compiler_diagnostics(tmp_path, mode, copies):
+    facts = [
+        f'fact shared {{ claim: "Fiction {i}" evidence {{ source: fixture quote: "Fiction" }} }}'
+        for i in range(copies)
+    ]
+    facts.extend([
+        'fact link { claim: "Fictional link" relations { related_to: missing }'
+        ' evidence { source: fixture quote: "Fictional link" } }',
+        'fact draft { claim: "Fictional draft without evidence" }',
+    ])
+    root = write_workspace(tmp_path / "fixture", source="\n".join(facts), enforcement=mode)
+    result = MemdslMCPService([str(root)]).status()
+    codes = {"unresolved_symbol": 1}
+    if copies > 1:
+        codes["duplicate_declaration_id"] = copies - 1
+    expected = {"total": copies, "errors": copies, "warnings": 0, "codes": codes}
+    assert result["diagnostic_summary"] == expected
+    if mode != "report":
+        assert result["view"]["diagnostic_summary"] == {
+            **expected, "enforced": copies, "blocking": copies - 1,
+        }
+        assert result["ok"] == (copies == 1)
+
+
 def test_hidden_edge_diagnostics_are_filtered_before_counts(tmp_path: Path) -> None:
     root = write_workspace(
         tmp_path / "hidden-diagnostic",
@@ -993,3 +1019,59 @@ def test_real_mcp_stdio_reuses_existing_tools_for_explicit_edges(
                     "reason_codes"]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("operation", [
+    "relation_edge", "explicit_edge", "relation_edge_event", "explicit_edge_event",
+    "dispute", "retract", "supersede", "confirm",
+])
+def test_edge_writes_report_unsupported_schema_without_changing_history(tmp_path, version, operation):
+    root = write_workspace(tmp_path / "workspace")
+    store = ReviewStore(staging_dir_for([str(root)]))
+    edge_id = "relation_edge:graph.alpha_supports_beta"
+    if operation == "confirm":
+        proposal = store.submit([str(root)], edge_source())
+        assert proposal["status"] == "pending_review"
+        action, arguments = "confirm", [proposal["proposal_id"]]
+    elif operation in ("dispute", "retract", "supersede"):
+        action = operation
+        arguments = [edge_id, "--evidence-source", "fixture", "--evidence-quote", "synthetic"]
+        if operation == "supersede":
+            arguments.extend(["--replacement", "relation_edge:replacement"])
+    else:
+        action = "propose"
+        if operation in ("relation_edge", "explicit_edge"):
+            source = edge_source(spelling=operation)
+        else:
+            source = build_edge_transition_source(
+                edge_id, "dispute", evidence_source="fixture", evidence_quote="synthetic",
+                event_id="event.synthetic", event_at="2026-01-01T00:00:00Z",
+            ).replace("relation_edge_event ", operation + " ", 1)
+        proposal_file = tmp_path / "proposal.txt"
+        proposal_file.write_text(source, encoding="utf-8")
+        arguments = ["--source-file", str(proposal_file)]
+
+    manifest = {"schema_version": f"memdsl.workspace.v{version}", "schemas": []}
+    if version == 2:
+        manifest["linking"] = {"visibility": "report"}
+        manifest["enforcement"] = {"mode": "report"}
+    (root / "memdsl.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    def durable_state():
+        return {p.relative_to(root): p.read_bytes() for p in root.rglob("*")
+                if p.is_file() and (p.suffix in (".mem", ".proposal") or p.name == "audit.log")}
+
+    before = durable_state()
+    result = subprocess.run(
+        [sys.executable, "-m", "memdsl.cli", "edge", action, str(root), *arguments],
+        env={**os.environ, "PYTHONPATH": str(Path(sys.modules["memdsl"].__file__).resolve().parents[1])},
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr.splitlines() == [
+        f"edge {action} failed: first-class explicit Edge syntax requires "
+        "memdsl.workspace.v3 with features.explicit_edges='experimental-v1'",
+    ]
+    assert durable_state() == before

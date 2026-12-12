@@ -1,0 +1,76 @@
+{
+  "schema_version": "memdsl.intent_catalog.example.v1",
+  "global_rule_ids": ["boundary:house.no_void_print"],
+  "intents": [
+    {
+      "id": "boxoffice.issue_pass", "domain": "boxoffice", "action": "issue", "object": "admission_pass",
+      "domain_aliases": ["box office", "ticket desk", "front of house", "票房", "售票处", "前台"],
+      "action_aliases": ["issue", "print", "make", "prepare", "给", "开具", "印", "制作"],
+      "object_aliases": ["admission pass", "entry ticket", "performance ticket", "show ticket", "ticket for entry", "入场券", "演出票", "门票", "入场凭证"],
+      "rule_ids": ["boundary:pass.seat"]
+    },
+    {
+      "id": "boxoffice.count_sales", "domain": "boxoffice", "action": "count", "object": "ticket_sales",
+      "domain_aliases": ["box office", "ticket desk", "front of house", "票房", "售票处", "前台"],
+      "action_aliases": ["count", "total", "reconcile", "tally", "清点", "核对", "统计", "汇总"],
+      "object_aliases": ["ticket sales", "sold tickets", "box office receipts", "sales figures", "售票数", "票款", "门票销量", "已售票数"],
+      "rule_ids": []
+    },
+    {
+      "id": "stage.issue_cue_sheet", "domain": "stage", "action": "issue", "object": "lighting_cue_sheet",
+      "domain_aliases": ["stage management", "lighting booth", "stage", "舞台", "灯光间", "场控"],
+      "action_aliases": ["issue", "print", "publish", "write", "send", "编写", "印", "发", "出具"],
+      "object_aliases": ["lighting cue sheet", "light cues", "cue list", "lighting run sheet", "灯光提示单", "灯光口令表", "灯光执行表", "灯光提示表"],
+      "rule_ids": ["boundary:cues.go_call"]
+    },
+    {
+      "id": "stage.service_lights", "domain": "stage", "action": "service", "object": "lighting_equipment",
+      "domain_aliases": ["stage management", "lighting booth", "stage", "舞台", "灯光间", "场控"],
+      "action_aliases": ["service", "repair", "test", "replace", "检修", "维护", "测试", "更换"],
+      "object_aliases": ["lighting equipment", "stage lights", "lamp", "lighting console", "灯具", "舞台灯", "灯泡", "调光台"],
+      "rule_ids": []
+    },
+    {
+      "id": "wardrobe.issue_loan_slip", "domain": "wardrobe", "action": "issue", "object": "costume_loan_slip",
+      "domain_aliases": ["wardrobe", "costume shop", "costume desk", "服装间", "戏服库", "服装组"],
+      "action_aliases": ["issue", "print", "fill out", "make", "开具", "填写", "印", "制作"],
+      "object_aliases": ["costume loan slip", "costume checkout form", "wardrobe loan receipt", "costume borrowing record", "戏服借用单", "服装借条", "戏服外借记录", "服装借用凭证"],
+      "rule_ids": ["boundary:loan.return_by"]
+    },
+    {
+      "id": "wardrobe.sort_stock", "domain": "wardrobe", "action": "sort", "object": "costume_stock",
+      "domain_aliases": ["wardrobe", "costume shop", "costume desk", "服装间", "戏服库", "服装组"],
+      "action_aliases": ["sort", "arrange", "organize", "count", "整理", "清点", "分类", "排列"],
+      "object_aliases": ["costume stock", "costume rack", "costume shelves", "wardrobe inventory", "库存戏服", "戏服架", "服装库存", "服装架"],
+      "rule_ids": []
+    },
+    {
+      "id": "learning.print_handout", "domain": "learning", "action": "print", "object": "learner_handout",
+      "domain_aliases": ["teaching studio", "classroom", "workshop", "教室", "教学组", "工作坊"],
+      "action_aliases": ["print", "publish", "prepare", "hand out", "发", "印", "准备", "制作"],
+      "object_aliases": ["learner handout", "student worksheet", "participant notes", "class handout", "学员讲义", "学生练习纸", "课堂讲义", "学员资料"],
+      "rule_ids": ["boundary:handout.no_go_call"]
+    },
+    {
+      "id": "learning.book_room", "domain": "learning", "action": "reserve", "object": "teaching_room",
+      "domain_aliases": ["teaching studio", "classroom", "workshop", "教室", "教学组", "工作坊"],
+      "action_aliases": ["reserve", "book", "schedule", "预订", "预约", "排期"],
+      "object_aliases": ["teaching room", "classroom", "workshop room", "教室", "教学场地", "工作坊场地"],
+      "rule_ids": []
+    },
+    {
+      "id": "comms.publish_bulletin", "domain": "comms", "action": "publish", "object": "public_bulletin",
+      "domain_aliases": ["communications desk", "press office", "noticeboard", "宣传组", "公告栏", "宣传部"],
+      "action_aliases": ["publish", "post", "issue", "release", "发布", "张贴", "刊登", "发"],
+      "object_aliases": ["public bulletin", "public notice", "audience announcement", "house bulletin", "公众简报", "观众公告", "公告", "公示"],
+      "rule_ids": ["boundary:bulletin.issued_on"]
+    },
+    {
+      "id": "comms.brainstorm_topics", "domain": "comms", "action": "brainstorm", "object": "editorial_topics",
+      "domain_aliases": ["communications desk", "press office", "noticeboard", "宣传组", "公告栏", "宣传部"],
+      "action_aliases": ["brainstorm", "discuss", "suggest", "pitch", "讨论", "构思", "提议", "收集"],
+      "object_aliases": ["editorial topics", "bulletin ideas", "possible stories", "newsletter topics", "简报选题", "公告选题", "宣传点子", "候选选题"],
+      "rule_ids": []
+    }
+  ]
+}

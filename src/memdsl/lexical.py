@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import List
+from typing import AbstractSet, List
 
 
 LEXICAL_CONTRACT_VERSION = "memdsl.lexical.cjk-bigram.v1"
@@ -21,11 +21,11 @@ QUERY_STOPWORDS = frozenset({
 })
 
 
-def query_terms(text: str) -> List[str]:
+def query_terms(text: str, *, stopwords: AbstractSet[str] = QUERY_STOPWORDS) -> List[str]:
     """Return normalized non-stopword terms while preserving input order."""
     terms = []
     for term in QUERY_WORD_RE.findall(str(text or "").lower()):
-        if term in QUERY_STOPWORDS:
+        if term in stopwords:
             continue
         if term.isascii() or len(term) == 1:
             terms.append(term)

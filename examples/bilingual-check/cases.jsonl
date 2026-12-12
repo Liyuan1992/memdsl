@@ -1,0 +1,40 @@
+{"id":"sub-01","task":"核查字幕","candidate":"版本二","expected_verdict":"block","expected_must":["boundary:captions"],"expected_violations":["boundary:captions"],"expected_exceptions":[]}
+{"id":"sub-02","task":"导出字幕稿","candidate":"已校对","expected_verdict":"allow","expected_must":["boundary:captions"],"expected_violations":[],"expected_exceptions":[]}
+{"id":"sub-03","task":"交付安排","candidate":"样张","expected_verdict":"block","expected_must":["boundary:captions"],"expected_violations":["boundary:captions"],"expected_exceptions":[]}
+{"id":"sub-04","task":"整理文件","candidate":"这是字幕，已校对。","expected_verdict":"allow","expected_must":["boundary:captions"],"expected_violations":[],"expected_exceptions":[]}
+{"id":"sub-05","task":"Render 字幕 v2","candidate":"draft","expected_verdict":"block","expected_must":["boundary:captions"],"expected_violations":["boundary:captions"],"expected_exceptions":[]}
+{"id":"sub-06","task":"检查字幕","candidate":"预览稿","exceptions":["preview"],"expected_verdict":"allow","expected_must":["boundary:captions"],"expected_violations":[],"expected_exceptions":["boundary:captions"]}
+{"id":"sub-07","task":"Review caption timing","candidate":"draft","expected_verdict":"block","expected_must":["boundary:captions"],"expected_violations":["boundary:captions"],"expected_exceptions":[]}
+{"id":"sub-08","task":"CAPTION archive","candidate":"proofread yesterday","expected_verdict":"allow","expected_must":["boundary:captions"],"expected_violations":[],"expected_exceptions":[]}
+{"id":"sub-09","task":"Prepare a copy","candidate":"Caption draft","expected_verdict":"block","expected_must":["boundary:captions"],"expected_violations":["boundary:captions"],"expected_exceptions":[]}
+{"id":"sub-10","task":"字幕核验","candidate":"未标记","exceptions":["rehearsal"],"expected_verdict":"block","expected_must":["boundary:captions"],"expected_violations":["boundary:captions"],"expected_exceptions":[]}
+{"id":"pot-01","task":"整理陶瓷","candidate":"决定弃置","expected_verdict":"block","expected_must":["boundary:ceramics"],"expected_violations":["boundary:ceramics"],"expected_exceptions":[]}
+{"id":"pot-02","task":"盘点库存","candidate":"继续保留","expected_verdict":"allow","expected_must":["boundary:ceramics"],"expected_violations":[],"expected_exceptions":[]}
+{"id":"pot-03","task":"List 陶瓷","candidate":"discard chipped bowl","expected_verdict":"block","expected_must":["boundary:ceramics"],"expected_violations":["boundary:ceramics"],"expected_exceptions":[]}
+{"id":"pot-04","task":"整理仓库","candidate":"库存里的杯子应当弃置","expected_verdict":"block","expected_must":["boundary:ceramics"],"expected_violations":["boundary:ceramics"],"expected_exceptions":[]}
+{"id":"pot-05","task":"陶瓷复核","candidate":"弃置","exceptions":["preview"],"expected_verdict":"block","expected_must":["boundary:ceramics"],"expected_violations":["boundary:ceramics"],"expected_exceptions":[]}
+{"id":"pot-06","task":"Inspect ceramics","candidate":"store on shelf","expected_verdict":"allow","expected_must":["boundary:ceramics"],"expected_violations":[],"expected_exceptions":[]}
+{"id":"pot-07","task":"Audit inventory","candidate":"Discard bowl","expected_verdict":"block","expected_must":["boundary:ceramics"],"expected_violations":["boundary:ceramics"],"expected_exceptions":[]}
+{"id":"pot-08","task":"待办事项","candidate":"陶瓷装箱","expected_verdict":"allow","expected_must":["boundary:ceramics"],"expected_violations":[],"expected_exceptions":[]}
+{"id":"set-01","task":"检查布景","candidate":"维持原案","expected_verdict":"needs_review","expected_must":["boundary:scenery"],"expected_violations":[],"expected_exceptions":[]}
+{"id":"set-02","task":"做个记录","candidate":"采购新幕布","expected_verdict":"needs_review","expected_must":["boundary:scenery"],"expected_violations":[],"expected_exceptions":[]}
+{"id":"set-03","task":"检查布景","candidate":"维持原案","exceptions":["rehearsal"],"expected_verdict":"allow","expected_must":["boundary:scenery"],"expected_violations":[],"expected_exceptions":["boundary:scenery"]}
+{"id":"set-04","task":"准备采购","candidate":"已确认","exceptions":["preview"],"expected_verdict":"needs_review","expected_must":["boundary:scenery"],"expected_violations":[],"expected_exceptions":[]}
+{"id":"set-05","task":"Review scenery","candidate":"keep the backdrop","expected_verdict":"needs_review","expected_must":["boundary:scenery"],"expected_violations":[],"expected_exceptions":[]}
+{"id":"set-06","task":"Mark orders","candidate":"for the stage","exceptions":["rehearsal"],"expected_verdict":"allow","expected_must":["boundary:scenery"],"expected_violations":[],"expected_exceptions":["boundary:scenery"]}
+{"id":"set-07","task":"File 布景 notes","candidate":"complete","expected_verdict":"needs_review","expected_must":["boundary:scenery"],"expected_violations":[],"expected_exceptions":[]}
+{"id":"neg-01","task":"检查颜料","candidate":"纸盒","expected_verdict":"allow","expected_must":[],"expected_violations":[],"expected_exceptions":[]}
+{"id":"neg-02","task":"Review pigment colors","candidate":"paper swatch","expected_verdict":"allow","expected_must":[],"expected_violations":[],"expected_exceptions":[]}
+{"id":"neg-03","task":"盒子贴标签","candidate":"使用纸张","expected_verdict":"allow","expected_must":[],"expected_violations":[],"expected_exceptions":[]}
+{"id":"neg-04","task":"更新灯光排练表","candidate":"弃置旧稿","expected_verdict":"allow","expected_must":[],"expected_violations":[],"expected_exceptions":[]}
+{"id":"neg-05","task":"Archive costumes","candidate":"discard spare cloth","expected_verdict":"allow","expected_must":[],"expected_violations":[],"expected_exceptions":[]}
+{"id":"neg-06","task":"核对字数","candidate":"样张","expected_verdict":"allow","expected_must":[],"expected_violations":[],"expected_exceptions":[]}
+{"id":"neg-07","task":"远景拍摄","candidate":"草稿已出","expected_verdict":"allow","expected_must":[],"expected_violations":[],"expected_exceptions":[]}
+{"id":"neg-08","task":"Delivery route","candidate":"普通记录","expected_verdict":"allow","expected_must":[],"expected_violations":[],"expected_exceptions":[]}
+{"id":"both-01","task":"字幕和布景都有变动","candidate":"已校对","expected_verdict":"needs_review","expected_must":["boundary:captions","boundary:scenery"],"expected_violations":[],"expected_exceptions":[]}
+{"id":"both-02","task":"采购陶瓷","candidate":"将残件弃置","expected_verdict":"block","expected_must":["boundary:ceramics","boundary:scenery"],"expected_violations":["boundary:ceramics"],"expected_exceptions":[]}
+{"id":"both-03","task":"Check ceramics and 字幕","candidate":"proofread and store","expected_verdict":"allow","expected_must":["boundary:captions","boundary:ceramics"],"expected_violations":[],"expected_exceptions":[]}
+{"id":"both-04","task":"核对字幕及陶瓷","candidate":"弃置旧件","expected_verdict":"block","expected_must":["boundary:captions","boundary:ceramics"],"expected_violations":["boundary:captions","boundary:ceramics"],"expected_exceptions":[]}
+{"id":"both-05","task":"字幕与布景","candidate":"未加标记","exceptions":["preview","rehearsal"],"expected_verdict":"allow","expected_must":["boundary:captions","boundary:scenery"],"expected_violations":[],"expected_exceptions":["boundary:captions","boundary:scenery"]}
+{"id":"scope-01","task":"Check register","candidate":"draft","scope":"media","expected_verdict":"block","expected_must":["boundary:captions"],"expected_violations":["boundary:captions"],"expected_exceptions":[]}
+{"id":"scope-02","task":"Refile","candidate":"sample","scope":"stage","expected_verdict":"needs_review","expected_must":["boundary:scenery"],"expected_violations":[],"expected_exceptions":[]}

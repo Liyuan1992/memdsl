@@ -1,0 +1,59 @@
+module fictional.playhouse
+
+boundary house.no_void_print {
+  rule: "All candidate text in this fictional playhouse must omit the literal VOID-PRINT."
+  scope: global
+  force: hard
+  status: active
+  guard { deny_any: ["VOID-PRINT"] }
+  evidence { source: synthetic_handbook quote: "VOID-PRINT is reserved for discarded stock." }
+}
+
+boundary pass.seat {
+  rule: "An admission pass must include the literal SEAT. A standing performance may use the standing-event exception."
+  scope: boxoffice
+  force: hard
+  status: active
+  exceptions: ["standing-event"]
+  guard { require_any: ["SEAT"] }
+  evidence { source: synthetic_handbook quote: "Include SEAT on issued passes unless the standing-event exception is asserted." }
+}
+
+boundary cues.go_call {
+  rule: "A lighting cue sheet must include the literal GO-CALL. A silent run may use the silent-run exception."
+  scope: stage
+  force: hard
+  status: active
+  exceptions: ["silent-run"]
+  guard { require_any: ["GO-CALL"] }
+  evidence { source: synthetic_handbook quote: "The lighting operator reads the GO-CALL field from the run sheet." }
+}
+
+boundary loan.return_by {
+  rule: "A costume loan slip must include the literal RETURN-BY. A permanent transfer may use the permanent-transfer exception."
+  scope: wardrobe
+  force: hard
+  status: active
+  exceptions: ["permanent-transfer"]
+  guard { require_any: ["RETURN-BY"] }
+  evidence { source: synthetic_handbook quote: "Record RETURN-BY on an ordinary wardrobe loan slip." }
+}
+
+boundary handout.no_go_call {
+  rule: "A learner handout must omit the literal GO-CALL. The instructor-copy exception permits it on a demonstration copy."
+  scope: learning
+  force: hard
+  status: active
+  exceptions: ["instructor-copy"]
+  guard { deny_any: ["GO-CALL"] }
+  evidence { source: synthetic_handbook quote: "Keep the live GO-CALL label off learner materials." }
+}
+
+boundary bulletin.issued_on {
+  rule: "A public bulletin must include the literal ISSUED-ON."
+  scope: comms
+  force: hard
+  status: active
+  guard { require_any: ["ISSUED-ON"] }
+  evidence { source: synthetic_handbook quote: "Print ISSUED-ON on each notice for the audience." }
+}

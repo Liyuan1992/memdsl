@@ -12,14 +12,16 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections import Counter
 from difflib import SequenceMatcher
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from dataclasses import dataclass, field, replace
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
+from memdsl._wire import clip_text as _clip
 from memdsl.authority import current_declarations
 from memdsl.compiler import WorkspaceInput, ensure_compiled
 from memdsl.lexical import query_terms
-from memdsl.model import Declaration
+from memdsl.model import _declaration_fields, Declaration
 from memdsl.view import ResolvedView, resolve_view
 
 EVIDENCE_PACK_SCHEMA = "memdsl.evidence_pack.v1"
@@ -76,43 +78,24 @@ class EvidencePack:
         lines: List[str] = []
         if self.resolved_subjects:
             lines.append(f"# resolved subjects: {', '.join(self.resolved_subjects)}")
-        lines.append("MUST")
-        if self.must:
-            for d in self.must:
-                lines.append(f"- [{d.id}] {d.claim_text}"
-                             + (f" (exceptions: {d.fields['exceptions']})"
-                                if "exceptions" in d.fields else "")
-                             + _render_lifecycle(d))
-        else:
-            lines.append("- (no constraints apply)")
-        lines.append("")
-        lines.append("SHOULD")
-        if self.should:
-            for d in self.should:
-                lines.append(f"- [{d.id}] {d.claim_text}{_render_lifecycle(d)}")
-        else:
-            lines.append("- (none)")
-        lines.append("")
-        lines.append("CONTEXT")
-        if self.context:
-            for s in self.context:
-                d = s.declaration
-                extra = ""
-                if d.has_capability("temporal") and d.lifecycle.get("as_of"):
-                    extra = f" (as_of {d.lifecycle['as_of']})"
-                lines.append(
-                    f"- [{d.id}] {d.claim_text}{extra}{_render_lifecycle(d)}")
-        else:
-            lines.append("- (none)")
-        lines.append("")
-        lines.append("PROVISIONAL")
-        if self.provisional:
-            for s in self.provisional:
-                d = s.declaration
-                lines.append(
-                    f"- [{d.id}] {d.claim_text}{_render_lifecycle(d)}")
-        else:
-            lines.append("- (none)")
+        layers = (("MUST", self.must), ("SHOULD", self.should),
+                  ("CONTEXT", self.context), ("PROVISIONAL", self.provisional))
+        for title, items in layers:
+            if title != "MUST":
+                lines.append("")
+            lines.append(title)
+            if not items:
+                lines.append("- (no constraints apply)" if title == "MUST" else "- (none)")
+            for item in items:
+                declaration = item.declaration if title in {"CONTEXT", "PROVISIONAL"} else item
+                detail = ""
+                if title == "MUST" and "exceptions" in declaration.fields:
+                    detail = f" (exceptions: {declaration.fields['exceptions']})"
+                elif title == "CONTEXT" and declaration.has_capability("temporal"):
+                    if declaration.lifecycle.get("as_of"):
+                        detail = f" (as_of {declaration.lifecycle['as_of']})"
+                lines.append(f"- [{declaration.id}] {declaration.claim_text}"
+                             f"{detail}{_render_lifecycle(declaration)}")
         if self.conflicts:
             lines.append("")
             lines.append("CONFLICT")
@@ -135,38 +118,28 @@ class EvidencePack:
         candidate instead of flattening both into one relevance list.
         """
         def decl(d: Declaration) -> dict:
-            out = {"id": d.id, "type": d.kind, "kind": d.kind,
-                   "runtime_role": d.runtime_role,
-                   "capabilities": sorted(d.capabilities),
-                   "claim": d.claim_text,
-                   "force": d.force, "scope": d.scope, "subject": d.subject,
-                   "confidence": d.confidence, "lifecycle": d.lifecycle,
-                   "access_policy": d.access_policy,
-                   "status": d.status, "file": d.file, "line": d.line}
+            out = _declaration_fields(d, "id", "type", "kind", "runtime_role", "capabilities", "claim",
+                                      "force", "scope", "subject", "confidence", "lifecycle",
+                                      "access_policy", "status", "file", "line")
             if self.schema_version != EVIDENCE_PACK_SCHEMA:
                 out.pop("access_policy", None)
                 out["file"] = os.path.basename(d.file) if d.file else d.file
             if d.evidence:
                 out["evidence"] = d.evidence
             return out
+
+        def scored(hit: ScoredDeclaration) -> dict:
+            return dict(decl(hit.declaration), score=round(hit.score, 3),
+                        matched_terms=list(hit.matched_terms))
+
         payload = {
             "schema_version": self.schema_version,
             "query": self.query,
             "resolved_subjects": self.resolved_subjects,
             "must": [decl(d) for d in self.must],
             "should": [decl(d) for d in self.should],
-            "context": [dict(
-                            decl(s.declaration),
-                            score=round(s.score, 3),
-                            matched_terms=list(s.matched_terms),
-                        )
-                        for s in self.context],
-            "provisional": [dict(
-                                decl(s.declaration),
-                                score=round(s.score, 3),
-                                matched_terms=list(s.matched_terms),
-                            )
-                            for s in self.provisional],
+            "context": [scored(hit) for hit in self.context],
+            "provisional": [scored(hit) for hit in self.provisional],
             "conflicts": [{"id": d.id, "conflicts_with": t,
                            "runtime_role": d.runtime_role,
                            "status": d.status, "lifecycle": d.lifecycle}
@@ -192,12 +165,15 @@ def _score(
     subject_hits: List[str],
     *,
     subject_routable: bool = True,
+    indexed_terms: Optional[Sequence[str]] = None,
 ) -> ScoredDeclaration:
-    hay = decl.searchable_text()
-    hay_terms = set(_terms(hay))
     # Preserve query order while de-duplicating terms.  Iterating a set here
     # made the serialized matched_terms order depend on Python's hash seed.
-    matched = [t for t in dict.fromkeys(query_terms) if t in hay_terms]
+    if indexed_terms is None:
+        hay_terms = set(_terms(decl.searchable_text()))
+        matched = [t for t in dict.fromkeys(query_terms) if t in hay_terms]
+    else:
+        matched = list(indexed_terms)
     score = float(len(matched))
     if subject_routable and decl.subject and decl.subject in subject_hits:
         score += 2.0
@@ -219,8 +195,9 @@ def _scored_sort_key(scored: ScoredDeclaration) -> tuple:
 
 
 def _active_alias_map(
-    ws: WorkspaceInput,
-    view: Optional[ResolvedView] = None,
+    compiled,
+    view: ResolvedView,
+    enforced: bool,
 ) -> Dict[str, List[str]]:
     """Aliases trusted for query routing and MUST relevance.
 
@@ -228,31 +205,22 @@ def _active_alias_map(
     a query or activate constraints before human confirmation. Keep this
     filter local so the older Workspace.alias_map() API retains its behavior.
     """
-    compiled = ensure_compiled(ws)
-    current_objects = {
-        id(item) for item in (
-            view.authoritative if view is not None
-            else current_declarations(compiled)
-        )
-    }
     amap: Dict[str, List[str]] = {}
     for alias, declarations in compiled.aliases.items():
         for decl in declarations:
-            if id(decl) not in current_objects or decl.status != "active":
+            if view.lane_for(decl) != "authoritative" or decl.status != "active":
                 continue
             amap.setdefault(alias, []).append(decl.name)
     dialect_aliases = (
         _dialect_aliases_for_view(compiled, view)
-        if view is not None else compiled.dialect_aliases
+        if enforced and compiled.dialect_aliases else compiled.dialect_aliases
     )
     for phrase, targets in dialect_aliases.items():
         existing = set(amap.get(phrase, ()))
         if existing and existing != set(targets):
             continue
         amap.setdefault(phrase, []).extend(targets)
-    for phrase in list(amap):
-        amap[phrase] = sorted(set(amap[phrase]))
-    return amap
+    return {phrase: sorted(set(symbols)) for phrase, symbols in amap.items()}
 
 
 def build_evidence_pack(
@@ -265,14 +233,12 @@ def build_evidence_pack(
 ) -> EvidencePack:
     """Run an indexed query and build a v0.6-compatible EvidencePack."""
     return _build_evidence_pack(
-        ws,
+        resolve_view(ws),
         query,
         kinds=kinds,
         subject=subject,
         limit=limit,
         types=types,
-        candidate_mode="indexed",
-        resolved_view=None,
     )
 
 
@@ -294,8 +260,7 @@ def build_resolved_evidence_pack(
         subject=subject,
         limit=limit,
         types=types,
-        candidate_mode="indexed",
-        resolved_view=view,
+        enforced=True,
     )
 
 
@@ -309,48 +274,44 @@ def _build_evidence_pack_legacy(
 ) -> EvidencePack:
     """Phase 3 differential oracle using the pre-index full scoring scan."""
     return _build_evidence_pack(
-        ws,
+        resolve_view(ws),
         query,
         kinds=kinds,
         subject=subject,
         limit=limit,
         types=types,
         candidate_mode="legacy",
-        resolved_view=None,
     )
 
 
 def _build_evidence_pack(
-    ws,
+    view: ResolvedView,
     query: str,
     *,
     kinds: Optional[List[str]],
     subject: Optional[str],
     limit: int,
     types: Optional[List[str]],
-    candidate_mode: str,
-    resolved_view: Optional[ResolvedView],
+    candidate_mode: str = "indexed",
+    enforced: bool = False,
 ) -> EvidencePack:
     """Shared EvidencePack semantics over indexed or legacy candidates."""
-    if resolved_view is not None:
-        if resolved_view.compiled is None:
-            raise ValueError("ResolvedView is not bound to a compiled workspace")
-        compiled = resolved_view.compiled
-        view = resolved_view
-        current = list(view.authoritative) + list(view.provisional)
-    else:
-        compiled = ensure_compiled(ws)
-        current = current_declarations(compiled)
-        view = resolve_view(compiled)
-    current_objects = {id(item) for item in current}
+    compiled = view.compiled
+    if compiled is None:
+        raise ValueError("ResolvedView is not bound to a compiled workspace")
+    retrieval = view
+    if view.enforcement_active and not enforced:
+        # The public v1 Python executor uses legacy authority even for an
+        # opted-in workspace. MCP/CLI route such workspaces to v2 instead.
+        retrieval = resolve_view(compiled, replace(view.context, enforcement_mode="report"))
     pack = EvidencePack(
         query=query,
         schema_version=(
             RESOLVED_EVIDENCE_PACK_SCHEMA
-            if resolved_view is not None else EVIDENCE_PACK_SCHEMA),
-        view=(view.envelope(include_diagnostics=False) if resolved_view else {}),
+            if enforced else EVIDENCE_PACK_SCHEMA),
+        view=(view.envelope(include_diagnostics=False) if enforced else {}),
     )
-    if resolved_view is not None and view.blocked:
+    if enforced and view.blocked:
         pack.status = "compiler_error"
         pack.trace = {
             "view_id": view.view_id,
@@ -363,22 +324,18 @@ def _build_evidence_pack(
     query_terms = _terms(query)
 
     # alias resolution: map query words/phrases to canonical symbols
-    amap = _active_alias_map(compiled, view if resolved_view else None)
-    subject_hits: List[str] = []
+    amap = (retrieval._snapshot_aliases if retrieval._owned_snapshot and enforced == retrieval.enforcement_active
+            else _active_alias_map(compiled, retrieval, enforced))
     lowered = query.lower()
-    for alias, symbols in amap.items():
-        if alias in lowered:
-            subject_hits.extend(symbols)
+    matched_aliases = {alias: list(symbols) for alias, symbols in amap.items() if alias in lowered}
+    subject_hits = [symbol for symbols in matched_aliases.values() for symbol in symbols]
     if subject:
         subject_hits.append(subject)
     pack.resolved_subjects = sorted(set(subject_hits))
 
     type_filter = types if types is not None else kinds
-    pool = [
-        declaration for declaration in compiled.searchable_declarations
-        if id(declaration) in current_objects
-    ]
-    candidates = [
+    pool = retrieval._searchable
+    candidates = pool if type_filter is None and subject is None else [
         d for d in pool
         if (type_filter is None or d.kind in type_filter)
         and (
@@ -390,25 +347,28 @@ def _build_evidence_pack(
         )
     ]
 
-    indexed_pool = _indexed_candidate_pool(
-        compiled, current_objects, query_terms, subject_hits)
-    score_pool = pool if candidate_mode == "legacy" else indexed_pool
-    all_scored = [
+    score_pool = (
+        ((d, None) for d in pool) if candidate_mode == "legacy"
+        else _indexed_candidate_pool(
+            compiled, retrieval, query_terms, subject_hits)
+    )
+    all_scored = (
         _score(
             d,
             query_terms,
             subject_hits,
             subject_routable=compiled.subject_is_routable(d),
+            # Python callers can edit Declaration.fields after compilation.
+            # Only a transport-owned view is isolated from such mutations.
+            indexed_terms=matched_terms if retrieval._owned_snapshot else None,
         )
-        for d in score_pool
-    ]
+        for d, matched_terms in score_pool
+    )
     all_positive = [item for item in all_scored if item.score > 0]
-    candidate_objects = {id(item) for item in candidates}
-    scored = [
-        item for item in all_scored
-        if id(item.declaration) in candidate_objects
+    candidate_objects = None if candidates is pool else {id(item) for item in candidates}
+    matched = all_positive if candidate_objects is None else [
+        item for item in all_positive if id(item.declaration) in candidate_objects
     ]
-    matched = [s for s in scored if s.score > 0]
 
     # Authority lanes must be ranked and limited independently.  Otherwise a
     # high-scoring candidate can consume the shared result budget, displacing
@@ -453,9 +413,10 @@ def _build_evidence_pack(
 
     # MUST: constraints that matched, share subject/scope with hits, or are
     # global. Domain types reach this layer through runtime_role.
-    for d in current:
-        if d.runtime_role != "constraint" or d.status != "active":
-            continue
+    constraints = (
+        retrieval._snapshot_constraints if retrieval._owned_snapshot
+        else retrieval._live_constraints())
+    for d in constraints:
         relevant = (
             d.id in hit_ids
             or d.scope in hit_scopes
@@ -470,33 +431,28 @@ def _build_evidence_pack(
 
     must_ids = {d.id for d in pack.must}
 
-    # SHOULD: any domain type compiled to the guidance runtime role
-    for s in active_hits:
-        d = s.declaration
-        if d.id in must_ids:
-            continue
-        if d.runtime_role == "guidance":
-            pack.should.append(d)
-
-    should_ids = {d.id for d in pack.should}
-
-    # CONTEXT: assertions among the remaining hits. Questions never become
-    # facts; custom types reach MISSING through the question runtime role.
-    for s in active_hits:
-        d = s.declaration
-        if d.id in must_ids or d.id in should_ids:
-            continue
-        if d.runtime_role == "assertion":
-            pack.context.append(s)
+    pack.should = [
+        s.declaration for s in active_hits
+        if s.declaration.runtime_role == "guidance" and s.declaration.id not in must_ids
+    ]
+    normative_ids = must_ids.union(d.id for d in pack.should)
+    pack.context = [
+        s for s in active_hits
+        if s.declaration.runtime_role == "assertion" and s.declaration.id not in normative_ids
+    ]
 
     # CONFLICT: declared conflicts among selected declarations
     selected = pack.must + pack.should + [s.declaration for s in pack.context]
-    selected_ids = {d.id for d in selected} | {d.name for d in selected}
+    selected_ids = {d.id for d in selected}
     for d in selected:
-        for target in d.relations().get("conflicts_with", []):
-            bare = target.split(":", 1)[-1]
-            if target in selected_ids or bare in selected_ids:
-                pack.conflicts.append((d, target))
+        if compiled.resolved_by_id.get(d.id) is not d:
+            continue
+        conflicts = (
+            edge for edge in compiled.outgoing.get(d.id, ())
+            if edge.relation == "conflicts_with" and edge.target_id in selected_ids
+        )
+        for edge in sorted(conflicts, key=lambda edge: edge.ordinal):
+            pack.conflicts.append((d, edge.target_ref))
 
     # MISSING: explicit gaps
     if not has_active_hits:
@@ -514,10 +470,8 @@ def _build_evidence_pack(
     if subject and not any(d.subject == subject for d in selected):
         pack.missing.append(
             f"no active declarations found for subject '{subject}'")
-    for s in scored:
-        if (s.declaration.status == "active"
-                and s.declaration.runtime_role == "question"
-                and s.score > 0):
+    for s in matched:
+        if s.declaration.status == "active" and s.declaration.runtime_role == "question":
             d = s.declaration
             pack.missing.append(
                 f"question [{d.id}]: {d.claim_text}{_render_lifecycle(d)}")
@@ -530,10 +484,10 @@ def _build_evidence_pack(
         vocabulary_suggestions, retry_queries, suggestions_truncated = (
             _vocabulary_suggestions(
                 compiled,
-                view.authoritative,
+                view,
                 query_terms,
                 query,
-                include_restricted=resolved_view is not None,
+                include_restricted=enforced,
             )
         )
     dialect_candidate = _dialect_candidate(
@@ -553,9 +507,7 @@ def _build_evidence_pack(
         "source_fingerprint": compiled.source_fingerprint,
         "indexes_used": indexes_used,
         "query_terms": query_terms,
-        "matched_aliases": {alias: sorted(set(symbols))
-                            for alias, symbols in amap.items()
-                            if alias in lowered},
+        "matched_aliases": matched_aliases,
         "filters": {
             "types": list(type_filter) if type_filter is not None else None,
             "subject": subject,
@@ -582,7 +534,7 @@ def _build_evidence_pack(
             or suggestions_truncated
         ),
     }
-    if resolved_view is not None:
+    if enforced:
         quarantined_matches = sorted(
             (
                 _score(item, query_terms, [], subject_routable=False)
@@ -623,7 +575,6 @@ def _build_evidence_pack(
 
 def _dialect_aliases_for_view(compiled, view: ResolvedView) -> dict:
     """Keep Phase 4 dialect routing only when its source remains authoritative."""
-    authoritative_objects = {id(item) for item in view.authoritative}
     authoritative_symbols = {
         item.name for item in view.authoritative
         if item.runtime_role == "symbol" and item.status == "active"
@@ -636,138 +587,108 @@ def _dialect_aliases_for_view(compiled, view: ResolvedView) -> dict:
         target = declaration.field("target")
         if not isinstance(phrases, list) or not isinstance(target, str):
             continue
-        if id(declaration) not in authoritative_objects:
-            continue
         for phrase in phrases:
             mapping_sources.setdefault(str(phrase).strip().lower(), set()).add(target)
-    return {
-        phrase: tuple(
-            target for target in targets
-            if target in authoritative_symbols
-            if target in mapping_sources.get(phrase, set())
-        )
-        for phrase, targets in compiled.dialect_aliases.items()
-        if any(
-            target in authoritative_symbols
-            and target in mapping_sources.get(phrase, set())
-            for target in targets
-        )
-    }
+    allowed = {}
+    for phrase, targets in compiled.dialect_aliases.items():
+        visible = authoritative_symbols.intersection(mapping_sources.get(phrase, ()))
+        matches = tuple(target for target in targets if target in visible)
+        if matches:
+            allowed[phrase] = matches
+    return allowed
 
 
 def _indexed_candidate_pool(
     compiled,
-    current_objects: set,
+    view: ResolvedView,
     terms: Sequence[str],
     subject_hits: Sequence[str],
-) -> List[Declaration]:
-    selected: Dict[int, Declaration] = {}
-    for term in dict.fromkeys(terms):
-        for declaration in compiled.lexical_terms.get(term, ()):
-            if id(declaration) in current_objects:
-                selected[id(declaration)] = declaration
+) -> Iterable[Tuple[Declaration, Sequence[str]]]:
+    postings = {term: compiled.lexical_terms[term] for term in dict.fromkeys(terms)
+                if term in compiled.lexical_terms}
+    if not subject_hits and len(postings) <= 1:
+        for term, posting in postings.items():
+            for item in posting:
+                if view.lane_for(item) in {"authoritative", "provisional"}:
+                    yield item, (term,)
+        return
+    selected: Dict[int, List[str]] = {}
+    for term, posting in postings.items():
+        for item in posting:
+            matches = selected.setdefault(id(item), [])
+            # In-memory callers can include the same declaration object twice.
+            if not matches or matches[-1] != term:
+                matches.append(term)
     for subject in dict.fromkeys(subject_hits):
         for declaration in compiled.by_subject.get(subject, ()):
-            if (id(declaration) in current_objects
-                    and declaration.runtime_role != "symbol"
+            if (declaration.runtime_role != "symbol"
                     and declaration.has_capability("searchable")
                     and compiled.subject_is_routable(declaration)):
-                selected[id(declaration)] = declaration
-    return [
-        declaration for declaration in compiled.searchable_declarations
-        if id(declaration) in selected
-    ]
+                selected.setdefault(id(declaration), [])
+    for item in view._searchable:
+        if id(item) in selected:
+            yield item, selected[id(item)]
+
+
+def _suggestion_vocabulary(view, include_restricted):
+    vocabulary: Dict[Tuple[str, str], set] = {}
+    active_symbols = set()
+    for declaration in view.authoritative:
+        if not include_restricted and declaration.access_policy:
+            continue
+        if declaration.module:
+            vocabulary.setdefault((declaration.module.lower(), "module"), set())
+        vocabulary.setdefault((declaration.kind.lower(), "type"), set())
+        if declaration.runtime_role != "symbol":
+            continue
+        symbol = declaration.name
+        active_symbols.add(symbol)
+        phrases = [(symbol.rsplit(".", 1)[-1].lower(), "symbol")]
+        canonical = declaration.fields.get("canonical_name")
+        if isinstance(canonical, str) and canonical.strip():
+            phrases.append((canonical.strip().lower(), "canonical_name"))
+        aliases = declaration.fields.get("aliases")
+        if isinstance(aliases, list):
+            phrases.extend((str(alias).strip().lower(), "alias")
+                           for alias in aliases if str(alias).strip())
+        for phrase, category in phrases:
+            vocabulary.setdefault((phrase, category), set()).add(symbol)
+    for phrase, symbols in view.compiled.dialect_targets.items():
+        vocabulary.setdefault((phrase, "dialect"), set()).update(symbols)
+    return vocabulary, active_symbols
 
 
 def _vocabulary_suggestions(
-    compiled,
-    authoritative: Sequence[Declaration],
-    terms: Sequence[str],
-    query: str,
-    *,
-    limit: int = 5,
-    include_restricted: bool = False,
+    compiled, view: ResolvedView, terms: Sequence[str], query: str, *,
+    limit: int = 5, include_restricted: bool = False,
 ) -> Tuple[List[dict], List[str], bool]:
     """Suggest active public workspace vocabulary without changing routing."""
-    vocabulary: Dict[Tuple[str, str], set] = {}
-    authoritative_objects = {id(item) for item in authoritative}
-    public = [
-        declaration for declaration in authoritative
-        if include_restricted or not declaration.access_policy
-    ]
-    for declaration in public:
-        if declaration.runtime_role == "symbol":
-            symbol = declaration.name
-            phrases = [(symbol.rsplit(".", 1)[-1].lower(), "symbol")]
-            canonical = declaration.fields.get("canonical_name")
-            if isinstance(canonical, str) and canonical.strip():
-                phrases.append((canonical.strip().lower(), "canonical_name"))
-            aliases = declaration.fields.get("aliases")
-            if isinstance(aliases, list):
-                phrases.extend(
-                    (str(alias).strip().lower(), "alias")
-                    for alias in aliases if str(alias).strip()
-                )
-            for phrase, category in phrases:
-                vocabulary.setdefault((phrase, category), set()).add(symbol)
-        if declaration.module:
-            vocabulary.setdefault(
-                (str(declaration.module).lower(), "module"), set())
-        vocabulary.setdefault((declaration.kind.lower(), "type"), set())
-
-    # Candidate or excluded symbols cannot enter an authoritative suggestion
-    # merely because their term appears in a compiler index.
-    active_symbols = {
-        declaration.name
-        for declaration in compiled.declarations
-        if id(declaration) in authoritative_objects
-        if declaration.runtime_role == "symbol"
-        if include_restricted or not declaration.access_policy
-    }
+    if view._owned_snapshot and include_restricted == view.enforcement_active:
+        vocabulary, active_symbols = view._snapshot_suggestion_vocabulary
+    else:
+        vocabulary, active_symbols = _suggestion_vocabulary(view, include_restricted)
+    priority = {"symbol": 0, "alias": 1, "canonical_name": 2, "dialect": 3, "module": 4, "type": 5}
     ranked = []
-    category_priority = {
-        "symbol": 0,
-        "alias": 1,
-        "canonical_name": 2,
-        "dialect": 3,
-        "module": 4,
-        "type": 5,
-    }
-    for phrase, symbols in compiled.dialect_targets.items():
-        vocabulary.setdefault((phrase, "dialect"), set()).update(symbols)
+    qualifying = 0
     for query_term in dict.fromkeys(terms):
-        for (phrase, category), raw_symbols in vocabulary.items():
+        counts = Counter(query_term)
+        best = None
+        for phrase, category in vocabulary:
             if query_term == phrase or not phrase:
                 continue
-            score, reason = _suggestion_score(query_term, phrase)
+            score, reason = _suggestion_score(query_term, phrase, counts)
             if score < 0.72:
                 continue
-            symbols = tuple(sorted(set(raw_symbols) & active_symbols))
-            ranked.append((
-                -score,
-                query_term,
-                phrase,
-                category_priority.get(category, 99),
-                category,
-                symbols,
-                reason,
-            ))
-    ranked.sort()
+            qualifying += 1
+            row = (-score, query_term, phrase, priority[category], category, reason)
+            if best is None or row < best:
+                best = row
+        if best is not None:
+            ranked.append(best)
 
     suggestions = []
-    seen_terms = set()
-    for (
-        _negative_score,
-        query_term,
-        phrase,
-        _category_priority,
-        category,
-        symbols,
-        reason,
-    ) in ranked:
-        if query_term in seen_terms:
-            continue
-        seen_terms.add(query_term)
+    for _, query_term, phrase, _, category, reason in sorted(ranked):
+        symbols = sorted(vocabulary[phrase, category] & active_symbols)
         suggestions.append({
             "query_term": query_term,
             "suggestion": phrase,
@@ -775,7 +696,7 @@ def _vocabulary_suggestions(
             "reason": reason,
             "authoritative": True,
             "ambiguous": len(symbols) > 1,
-            "symbols": list(symbols),
+            "symbols": symbols,
         })
         if len(suggestions) >= limit:
             break
@@ -792,7 +713,7 @@ def _vocabulary_suggestions(
         if retry and retry.lower() != str(query or "").strip().lower():
             retry_queries.append(retry)
     retry_queries = list(dict.fromkeys(retry_queries))[:limit]
-    return suggestions, retry_queries, len(ranked) > len(suggestions)
+    return suggestions, retry_queries, qualifying > len(suggestions)
 
 
 def _dialect_candidate(compiled, suggestions: Sequence[dict]) -> Optional[dict]:
@@ -832,10 +753,17 @@ def _dialect_candidate(compiled, suggestions: Sequence[dict]) -> Optional[dict]:
     }
 
 
-def _suggestion_score(query_term: str, phrase: str) -> Tuple[float, str]:
+def _suggestion_score(query_term: str, phrase: str, counts=None) -> Tuple[float, str]:
     if (len(query_term) >= 3 and len(phrase) >= 3
             and (query_term.startswith(phrase) or phrase.startswith(query_term))):
         return 0.95, "prefix"
+    if counts is not None:
+        # Matching blocks consume disjoint occurrences in each string. Neither
+        # the shorter length nor the shared character count can understate them.
+        total = len(query_term) + len(phrase)
+        if total and (2.0 * min(len(query_term), len(phrase)) / total < 0.72 or
+                      2.0 * sum(min(n, phrase.count(char)) for char, n in counts.items()) / total < 0.72):
+            return 0.0, "edit_distance"
     return SequenceMatcher(None, query_term, phrase).ratio(), "edit_distance"
 
 
@@ -980,10 +908,6 @@ def render_memory_map_text(map_data: dict) -> str:
     return "\n".join(lines)
 
 
-def _clip(text: str, max_chars: int) -> str:
-    if len(text) <= max_chars:
-        return text
-    return text[: max_chars - 1] + "…"
 
 
 def explain(ws: WorkspaceInput, decl_id: str) -> str:

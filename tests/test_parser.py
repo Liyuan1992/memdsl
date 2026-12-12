@@ -1,3 +1,4 @@
+from itertools import product
 import pytest
 
 from memdsl.parser import ParseError, parse_text
@@ -57,6 +58,17 @@ decision d {
 def test_parse_string_escapes():
     doc = parse_text('fact f { claim: "line\\nbreak \\"quoted\\"" }')
     assert doc.declarations[0].fields["claim"] == 'line\nbreak "quoted"'
+
+
+def test_quoted_fragments_and_nested_atoms_preserve_values_and_locations():
+    fragments = [("雪", "雪"), (r'\"', '"'), (r'\\', "\\"),
+                 (r'\q', 'q'), ('\n', '\n'), (r'\n', '\n')]
+    for left, right in product(fragments, repeat=2):
+        encoded = left[0] + right[0]
+        source = f'fact a {{ claim: "{encoded}" scope: project(inner("x")) }} # skip\nfact b {{}}'
+        first, second = parse_text(source).declarations
+        assert first.fields == {"claim": left[1] + right[1], "scope": 'project(inner("x"))'}
+        assert second.line == 2 + encoded.count("\n")
 
 
 def test_unterminated_block_raises():

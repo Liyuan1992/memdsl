@@ -7,3 +7,8 @@ build/
 .cff-venv/
 .pytest_cache/
 .memdsl/
+/data/
+/logs/
+/tmp/
+.env
+.env.*

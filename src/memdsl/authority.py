@@ -40,6 +40,11 @@ def authoritative_superseded_ids(workspace: WorkspaceInput) -> Set[str]:
     }
 
 
+def _is_current(declaration: Declaration, status: str, superseded: Set[str]) -> bool:
+    return status not in EXCLUDED_STATUSES and (
+        not superseded or declaration.id not in superseded)
+
+
 def current_declarations(workspace: WorkspaceInput) -> List[Declaration]:
     """Return the shared v0.6 service set after safe supersede exclusion.
 
@@ -51,6 +56,5 @@ def current_declarations(workspace: WorkspaceInput) -> List[Declaration]:
     superseded = authoritative_superseded_ids(compiled)
     return [
         declaration for declaration in compiled.declarations
-        if declaration.status not in EXCLUDED_STATUSES
-        if declaration.id not in superseded
+        if _is_current(declaration, declaration.status, superseded)
     ]

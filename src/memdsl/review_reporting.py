@@ -21,10 +21,18 @@ from collections import defaultdict
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:  # pragma: no cover - imported only for static checking
-    from memdsl.review import ReviewStore
+    from memdsl.review import Proposal, ReviewStore
 
 
 LEGACY_UNKNOWN = "legacy_unknown"
+_SUMMARY_FIELDS = (
+    "route", "rule", "assessment_hash", "content_hash", "post_review_verdict",
+)
+REVIEW_FIELDS = (*_SUMMARY_FIELDS, "post_review_reason")
+_REVISION_ACTION = (
+    "create a schema-valid declaration proposal whose supersedes relation targets the flagged declaration, "
+    "then approve it manually"
+)
 POST_REVIEW_VERDICTS = frozenset({"confirm", "flag"})
 
 _GROUP_FIELDS = (
@@ -51,6 +59,14 @@ _COUNT_FIELDS = (
     "post_review_changes",
     "no_op",
 )
+
+
+def proposal_summary(proposal: Proposal, review: dict, *, fields=_SUMMARY_FIELDS) -> dict:
+    """Attach audit fields to one summary. MCP omits the post-review reason."""
+    summary = proposal.summary()
+    for key in fields:
+        summary[key] = review.get(key, LEGACY_UNKNOWN if key in ("route", "rule") else "")
+    return summary
 
 
 def proposal_review_metadata(
@@ -88,60 +104,41 @@ def review_stats(entries: Sequence[Mapping[str, object]]) -> dict:
         key = tuple(_text(values.get(field)) or LEGACY_UNKNOWN
                     for field in _GROUP_FIELDS)
         if key not in groups:
-            group = {field: value for field, value in zip(_GROUP_FIELDS, key)}
-            group.update({field: 0 for field in _COUNT_FIELDS})
-            groups[key] = group
+            groups[key] = {**dict(zip(_GROUP_FIELDS, key)), **dict.fromkeys(_COUNT_FIELDS, 0)}
         return groups[key]
 
     for proposal_id, item in metadata.items():
         group = group_for(item)
         record = replay["proposals"][proposal_id]
-        if record.get("propose") is not None:
-            group["proposed"] += 1
-
         route = item["route"]
-        if route == "queued" or (
-                route == LEGACY_UNKNOWN and item["status"] == "pending"):
-            group["queued"] += 1
-        if (item["decision"] == "queue"
-                and item["eligible_route"] == "auto_approve"
-                and route == "queued"):
-            group["would_auto_approve_shadow"] += 1
-        if item["sampled_to_queue"]:
-            group["sampled_to_queue"] += 1
-        if item["auto_approved"]:
-            group["auto_approved"] += 1
+        group["proposed"] += record.get("propose") is not None
+        group["queued"] += route == "queued" or (route == LEGACY_UNKNOWN and item["status"] == "pending")
+        group["would_auto_approve_shadow"] += (
+            item["decision"] == "queue" and item["eligible_route"] == "auto_approve" and route == "queued")
+        for field in ("sampled_to_queue", "auto_approved"):
+            group[field] += item[field]
 
-        decision = _entry(record.get("decision"))
-        decision_action = _text(decision.get("action"))
-        decision_by = _text(decision.get("by"))
-        if decision_action == "approve" and not decision_by.startswith("policy:"):
-            group["human_approved"] += 1
-            if item["sampled_to_queue"]:
-                group["sampled_human_approved"] += 1
-        elif decision_action == "reject":
-            group["human_rejected"] += 1
-            if item["sampled_to_queue"]:
-                group["sampled_human_rejected"] += 1
+        decision = record.get("decision", {})
+        action = _text(decision.get("action"))
+        human_approved = action == "approve" and not _text(decision.get("by")).startswith("policy:")
+        for outcome, applies in (("human_approved", human_approved), ("human_rejected", action == "reject")):
+            group[outcome] += applies
+            group["sampled_" + outcome] += applies and item["sampled_to_queue"]
 
-        if item["post_review_verdict"] == "confirm":
-            group["post_review_confirmed"] += 1
-        elif item["post_review_verdict"] == "flag":
-            group["post_review_flagged"] += 1
+        group["post_review_confirmed"] += item["post_review_verdict"] == "confirm"
+        group["post_review_flagged"] += item["post_review_verdict"] == "flag"
         group["post_review_changes"] += item["post_review_changes"]
 
     # A no-op is an attempted submission rather than a proposal.  Its own
     # immutable input_snapshot provides the grouping dimensions.
     for wrapped in replay["no_ops"]:
         event = wrapped["entry"]
-        group = group_for(_group_values(event, legacy=False))
+        group = group_for(_group_values(_route_fields(event)))
         group["no_op"] += 1
 
-    group_rows = []
-    for key in sorted(groups):
-        row = groups[key]
+    group_rows = [groups[key] for key in sorted(groups)]
+    for row in group_rows:
         _add_rates(row)
-        group_rows.append(row)
 
     totals = {field: sum(row[field] for row in group_rows)
               for field in _COUNT_FIELDS}
@@ -189,25 +186,23 @@ def review_digest(
         for target in item["supersedes"]:
             approved_superseders[target].append(proposal_id)
 
-    pending: List[dict] = []
-    sampled_queue: List[dict] = []
-    auto_approvals: List[dict] = []
-    unaudited: List[dict] = []
-    latest_flags: List[dict] = []
-    revision_needed: List[dict] = []
+    sections = {name: [] for name in (
+        "pending", "sampled_queue", "auto_approvals", "unaudited_auto_approvals",
+        "latest_flags", "revision_needed",
+    )}
 
     for proposal_id, item in sorted(metadata.items()):
         base = _digest_item(item, cursor)
         if item["status"] == "pending":
-            pending.append(base)
+            sections["pending"].append(base)
             if item["sampled_to_queue"]:
-                sampled_queue.append(copy.deepcopy(base))
+                sections["sampled_queue"].append(copy.deepcopy(base))
         if item["auto_approved"]:
-            auto_approvals.append(base)
+            sections["auto_approvals"].append(base)
             if not item["post_review_events"]:
                 unaudited_item = copy.deepcopy(base)
                 unaudited_item["next_action"] = "post-review confirm or flag"
-                unaudited.append(unaudited_item)
+                sections["unaudited_auto_approvals"].append(unaudited_item)
         if item["post_review_verdict"] == "flag":
             superseders = sorted(approved_superseders.get(
                 item["declaration_id"], []))
@@ -218,31 +213,22 @@ def review_digest(
                 "superseding_proposal_ids": superseders,
                 "revision_resolved": bool(superseders),
             })
-            latest_flags.append(flag_item)
+            sections["latest_flags"].append(flag_item)
             if not superseders:
-                needed = copy.deepcopy(flag_item)
-                needed["next_action"] = (
-                    "create a schema-valid declaration proposal whose "
-                    "supersedes relation targets the flagged declaration, "
-                    "then approve it manually"
-                )
-                revision_needed.append(needed)
+                sections["revision_needed"].append({**copy.deepcopy(flag_item), "next_action": _REVISION_ACTION})
 
-    _sort_digest_items(pending)
-    _sort_digest_items(sampled_queue)
-    _sort_digest_items(auto_approvals)
-    _sort_digest_items(unaudited)
-    _sort_digest_items(latest_flags)
-    _sort_digest_items(revision_needed)
+    for items in sections.values():
+        _sort_digest_items(items)
 
     attention: List[dict] = []
     seen = set()
-    for priority, attention_type, items in (
-        (1, "revision_needed", revision_needed),
-        (2, "unaudited_auto_approval", unaudited),
-        (3, "sampled_queue", sampled_queue),
-        (4, "pending", pending),
+    for priority, attention_type, section in (
+        (1, "revision_needed", "revision_needed"),
+        (2, "unaudited_auto_approval", "unaudited_auto_approvals"),
+        (3, "sampled_queue", "sampled_queue"),
+        (4, "pending", "pending"),
     ):
+        items = sections[section]
         for item in items:
             proposal_id = item["proposal_id"]
             if proposal_id in seen:
@@ -253,43 +239,24 @@ def review_digest(
             attention_item["attention_type"] = attention_type
             attention.append(attention_item)
 
-    activity = []
-    for wrapped in replay["entries"]:
-        event = wrapped["entry"]
-        if _text(event.get("action")) == "digest":
-            continue
-        if _is_recent(wrapped, cursor):
-            activity.append({
-                "ts": _text(event.get("ts")),
-                "action": _text(event.get("action")),
-                "proposal_id": _text(event.get("proposal_id")),
-            })
+    activity = [
+        {key: _text(wrapped["entry"].get(key)) for key in ("ts", "action", "proposal_id")}
+        for wrapped in replay["entries"]
+        if _text(wrapped["entry"].get("action")) != "digest" and _is_recent(wrapped, cursor)
+    ]
 
     through = ""
     if replay["entries"]:
         through = _text(replay["entries"][-1]["entry"].get("ts"))
-    counts = {
-        "pending": len(pending),
-        "sampled_queue": len(sampled_queue),
-        "auto_approvals": len(auto_approvals),
-        "unaudited_auto_approvals": len(unaudited),
-        "latest_flags": len(latest_flags),
-        "revision_needed": len(revision_needed),
-        "attention": len(attention),
-        "events_since": len(activity),
-    }
+    counts = {name: len(items) for name, items in sections.items()}
+    counts.update(attention=len(attention), events_since=len(activity))
     return {
         "schema_version": "memdsl.review.digest.v1",
         "since": cursor["since"],
         "cursor_source": cursor["source"],
         "through": through,
         "counts": counts,
-        "pending": pending,
-        "sampled_queue": sampled_queue,
-        "auto_approvals": auto_approvals,
-        "unaudited_auto_approvals": unaudited,
-        "latest_flags": latest_flags,
-        "revision_needed": revision_needed,
+        **sections,
         "attention": attention,
         "activity": activity,
     }
@@ -322,21 +289,17 @@ def record_post_review(
     before_entries = store.audit_entries(strict=True)
     before = proposal_review_metadata(before_entries).get(clean_id)
     if before is None:
-        return {"ok": False, "status": "not_found", "proposal_id": clean_id}
-    if not before["auto_approved"]:
-        return {
-            "ok": False,
-            "status": "not_auto_approved",
-            "proposal_id": clean_id,
-        }
-    assessment_hash = before["assessment_hash"]
-    if not assessment_hash:
-        return {
-            "ok": False,
-            "status": "missing_assessment_hash",
-            "proposal_id": clean_id,
-        }
+        status = "not_found"
+    elif not before["auto_approved"]:
+        status = "not_auto_approved"
+    elif not before["assessment_hash"]:
+        status = "missing_assessment_hash"
+    else:
+        status = ""
+    if status:
+        return {"ok": False, "status": status, "proposal_id": clean_id}
 
+    assessment_hash = before["assessment_hash"]
     previous_verdict = before["post_review_verdict"]
     details = {
         "by": clean_by,
@@ -363,10 +326,7 @@ def record_post_review(
         "post_review_changes": after["post_review_changes"],
     }
     if clean_verdict == "flag":
-        result["next_action"] = (
-            "create a schema-valid declaration proposal whose supersedes "
-            "relation targets the flagged declaration, then approve it manually"
-        )
+        result["next_action"] = _REVISION_ACTION
     return result
 
 
@@ -387,25 +347,14 @@ def _replay(entries: Sequence[Mapping[str, object]]) -> dict:
             continue
         if not proposal_id:
             continue
-        record = proposals.setdefault(proposal_id, {
-            "propose": None,
-            "route": None,
-            "route_fallback": None,
-            "decision": None,
-            "post_reviews": [],
-            "events": [],
-        })
-        record["events"].append(wrapped)
-        if action == "propose":
-            record["propose"] = wrapped
-        elif action == "route":
-            record["route"] = wrapped
-        elif action == "route_fallback":
-            record["route_fallback"] = wrapped
+        record = proposals.setdefault(proposal_id, {"post_reviews": []})
+        record["latest"] = wrapped
+        if action in ("propose", "route", "route_fallback"):
+            record[action] = event
         elif action in ("approve", "reject"):
-            record["decision"] = wrapped
+            record["decision"] = event
         elif action == "post_review":
-            record["post_reviews"].append(wrapped)
+            record["post_reviews"].append(event)
     return {
         "entries": wrapped_entries,
         "proposals": proposals,
@@ -415,26 +364,18 @@ def _replay(entries: Sequence[Mapping[str, object]]) -> dict:
 
 def _metadata_from_replay(replay: Mapping[str, object]) -> Dict[str, dict]:
     metadata = {}
-    proposals = replay["proposals"]
-    assert isinstance(proposals, Mapping)
-    for proposal_id, raw_record in proposals.items():
-        assert isinstance(raw_record, Mapping)
-        record = raw_record
-        route_wrapped = record.get("route")
-        route_event = _entry(route_wrapped)
-        fallback_event = _entry(record.get("route_fallback"))
-        decision_event = _entry(record.get("decision"))
-        propose_event = _entry(record.get("propose"))
-
-        has_route = bool(route_event)
-        route_values = (_group_values(route_event, legacy=False)
-                        if has_route else _legacy_group_values())
-        fields = _route_fields(route_event) if has_route else {}
+    for proposal_id, record in replay["proposals"].items():
+        route_event = record.get("route", {})
+        fallback_event = record.get("route_fallback", {})
+        decision_event = record.get("decision", {})
+        propose_event = record.get("propose", {})
+        fields = _route_fields(route_event)
+        route_values = _group_values(fields)
         decision = _text(fields.get("decision"))
         reason_codes = _string_list(fields.get("reason_codes"))
         if fallback_event:
             fallback_reasons = _string_list(fallback_event.get("reason_codes"))
-            reason_codes = _unique(reason_codes + fallback_reasons)
+            reason_codes = list(dict.fromkeys(reason_codes + fallback_reasons))
 
         decision_action = _text(decision_event.get("action"))
         decision_by = _text(decision_event.get("by"))
@@ -443,16 +384,9 @@ def _metadata_from_replay(replay: Mapping[str, object]) -> Dict[str, dict]:
             and decision_action == "approve"
             and decision_by.startswith("policy:")
         )
-        if decision_action == "approve":
-            status = "approved"
-        elif decision_action == "reject":
-            status = "rejected"
-        else:
-            status = "pending"
+        status = {"approve": "approved", "reject": "rejected"}.get(decision_action, "pending")
 
-        if fallback_event and status == "pending":
-            route = "queued"
-        elif decision == "queue":
+        if decision == "queue" or (fallback_event and status == "pending"):
             route = "queued"
         elif decision == "auto_approve" and auto_approved:
             route = "auto_approved"
@@ -463,39 +397,24 @@ def _metadata_from_replay(replay: Mapping[str, object]) -> Dict[str, dict]:
         else:
             route = LEGACY_UNKNOWN
 
-        post_reviews = record.get("post_reviews") or []
-        post_summary = _post_review_summary(post_reviews)
-        input_snapshot = fields.get("input_snapshot")
-        declaration = _nested_mapping(input_snapshot, "declaration")
-        relations = declaration.get("relations")
-        if not isinstance(relations, Mapping):
-            relations = {}
-        eligible = fields.get("eligible_assessment")
-        if not isinstance(eligible, Mapping):
-            eligible = {}
-        eligible_route = (
-            _text(eligible.get("decision"))
-            or _text(route_event.get("eligible_route"))
-        )
-        assessment_hash = (
-            _text(fields.get("assessment_hash"))
-            or _text(route_event.get("assessment_hash"))
-        )
+        declaration = _nested_mapping(fields.get("input_snapshot"), "declaration")
+        relations = _nested_mapping(declaration, "relations")
+        eligible_route = (_text(fields["eligible_assessment"].get("decision"))
+                          or _text(route_event.get("eligible_route")))
         declaration_id = (
             _text(declaration.get("id"))
             or _text(propose_event.get("declaration"))
             or _text(decision_event.get("declaration"))
         )
 
-        events = record.get("events") or []
-        latest = events[-1] if events else {"index": -1, "entry": {}}
+        latest = record["latest"]
         metadata[str(proposal_id)] = {
             "proposal_id": str(proposal_id),
             "route": route,
             "decision": decision or LEGACY_UNKNOWN,
             "rule": route_values["rule"],
             "policy_hash": route_values["policy_hash"],
-            "assessment_hash": assessment_hash,
+            "assessment_hash": fields["assessment_hash"],
             "content_hash": _text(fields.get("content_hash")),
             "kind": route_values["kind"],
             "runtime_role": route_values["runtime_role"],
@@ -517,18 +436,10 @@ def _metadata_from_replay(replay: Mapping[str, object]) -> Dict[str, dict]:
                 _text(decision_event.get("ts"))
                 if decision_action == "reject" else ""),
             "decided_by": decision_by,
-            **post_summary,
+            **_post_review_summary(record["post_reviews"]),
             "latest_activity_ts": _text(latest["entry"].get("ts")),
             "no_op_count": 0,
             "_latest_index": latest["index"],
-            "_route_index": (
-                route_wrapped["index"] if route_wrapped is not None else -1),
-            "_approval_index": (
-                record["decision"]["index"]
-                if record.get("decision") is not None
-                and decision_action == "approve" else -1),
-            "_post_review_index": post_summary.pop("_post_review_index"),
-            "_group_is_legacy": not has_route,
         }
 
     for wrapped in replay["no_ops"]:
@@ -542,70 +453,34 @@ def _route_fields(event: Mapping[str, object]) -> dict:
     assessment = event.get("assessment")
     if not isinstance(assessment, Mapping):
         assessment = event
-    eligible = event.get("eligible_assessment")
-    if not isinstance(eligible, Mapping):
-        eligible = {}
-    return {
-        "decision": _text(assessment.get("decision"))
-                    or _text(event.get("decision")),
-        "rule": _text(assessment.get("rule")) or _text(event.get("rule")),
-        "reason_codes": (
-            assessment.get("reason_codes", event.get("reason_codes", []))),
-        "policy_hash": (
-            _text(assessment.get("policy_hash"))
-            or _text(event.get("policy_hash"))),
-        "content_hash": (
-            _text(assessment.get("content_hash"))
-            or _text(event.get("content_hash"))),
-        "assessment_hash": (
-            _text(assessment.get("assessment_hash"))
-            or _text(event.get("assessment_hash"))),
-        "input_snapshot": assessment.get(
-            "input_snapshot", event.get("input_snapshot")),
-        "eligible_assessment": eligible,
+    fields = {
+        key: _text(assessment.get(key)) or _text(event.get(key))
+        for key in ("decision", "rule", "policy_hash", "content_hash", "assessment_hash")
     }
+    fields["reason_codes"] = assessment.get("reason_codes", event.get("reason_codes", []))
+    fields["input_snapshot"] = assessment.get("input_snapshot", event.get("input_snapshot"))
+    fields["eligible_assessment"] = _nested_mapping(event, "eligible_assessment")
+    return fields
 
 
-def _group_values(event: Mapping[str, object], *, legacy: bool) -> dict:
-    if legacy:
-        return _legacy_group_values()
-    fields = _route_fields(event)
+def _group_values(fields: Mapping[str, object]) -> dict:
     snapshot = fields.get("input_snapshot")
     declaration = _nested_mapping(snapshot, "declaration")
     context = _nested_mapping(snapshot, "context")
-    evidence = context.get("evidence")
-    if not isinstance(evidence, Mapping):
-        evidence = {}
-    return {
-        "kind": _text(declaration.get("kind")) or LEGACY_UNKNOWN,
-        "runtime_role": (
-            _text(declaration.get("runtime_role")) or LEGACY_UNKNOWN),
-        "rule": _text(fields.get("rule")) or LEGACY_UNKNOWN,
-        "client": _text(context.get("client")) or LEGACY_UNKNOWN,
-        "policy_hash": (
-            _text(fields.get("policy_hash")) or LEGACY_UNKNOWN),
-        "evidence_verifier": (
-            _text(evidence.get("verifier")) or LEGACY_UNKNOWN),
+    evidence = _nested_mapping(context, "evidence")
+    values = {
+        "kind": declaration.get("kind"), "runtime_role": declaration.get("runtime_role"),
+        "rule": fields.get("rule"), "client": context.get("client"),
+        "policy_hash": fields.get("policy_hash"), "evidence_verifier": evidence.get("verifier"),
     }
+    return {key: _text(value) or LEGACY_UNKNOWN for key, value in values.items()}
 
 
-def _legacy_group_values() -> dict:
-    return {field: LEGACY_UNKNOWN for field in _GROUP_FIELDS}
-
-
-def _post_review_summary(wrapped_events: Sequence[Mapping[str, object]]) -> dict:
-    verdicts = []
-    latest = {}
-    latest_index = -1
-    for wrapped in wrapped_events:
-        event = _entry(wrapped)
-        verdict = _text(event.get("verdict"))
-        if verdict not in POST_REVIEW_VERDICTS:
-            raise ValueError(
-                "post_review audit verdict must be 'confirm' or 'flag'")
-        verdicts.append(verdict)
-        latest = event
-        latest_index = int(wrapped.get("index", -1))
+def _post_review_summary(events: Sequence[Mapping[str, object]]) -> dict:
+    verdicts = [_text(event.get("verdict")) for event in events]
+    if any(verdict not in POST_REVIEW_VERDICTS for verdict in verdicts):
+        raise ValueError("post_review audit verdict must be 'confirm' or 'flag'")
+    latest = events[-1] if events else {}
     changes = sum(
         1 for previous, current in zip(verdicts, verdicts[1:])
         if previous != current)
@@ -617,7 +492,6 @@ def _post_review_summary(wrapped_events: Sequence[Mapping[str, object]]) -> dict
         "post_review_assessment_hash": _text(latest.get("assessment_hash")),
         "post_review_events": len(verdicts),
         "post_review_changes": changes,
-        "_post_review_index": latest_index,
     }
 
 
@@ -626,29 +500,18 @@ def _digest_cursor(
     explicit_since: Optional[str],
 ) -> dict:
     if explicit_since is not None:
-        clean = _single_line(explicit_since, "since", allow_empty=False)
-        return {
-            "since": clean,
-            "source": "explicit",
-            "datetime": _parse_timestamp(clean, "since"),
-            "index": None,
-        }
-    for wrapped in reversed(wrapped_entries):
-        event = wrapped["entry"]
-        if _text(event.get("action")) == "digest":
-            stamp = _text(event.get("ts"))
-            return {
-                "since": stamp,
-                "source": "last_digest",
-                "datetime": _parse_timestamp(stamp, "digest.ts"),
-                "index": wrapped["index"],
-            }
-    return {
-        "since": "",
-        "source": "beginning",
-        "datetime": None,
-        "index": None,
-    }
+        stamp = _single_line(explicit_since, "since", allow_empty=False)
+        source, index = "explicit", None
+        parsed = _parse_timestamp(stamp, "since")
+    else:
+        stamp, source, index, parsed = "", "beginning", None, None
+        for wrapped in reversed(wrapped_entries):
+            event = wrapped["entry"]
+            if _text(event.get("action")) == "digest":
+                stamp, source, index = _text(event.get("ts")), "last_digest", wrapped["index"]
+                parsed = _parse_timestamp(stamp, "digest.ts")
+                break
+    return {"since": stamp, "source": source, "datetime": parsed, "index": index}
 
 
 def _digest_item(item: Mapping[str, object], cursor: Mapping[str, object]) -> dict:
@@ -656,22 +519,15 @@ def _digest_item(item: Mapping[str, object], cursor: Mapping[str, object]) -> di
         "index": int(item.get("_latest_index", -1)),
         "entry": {"ts": _digest_relevant_ts(item)},
     }
-    return {
-        "proposal_id": item["proposal_id"],
-        "declaration_id": item["declaration_id"],
-        "status": item["status"],
-        "route": item["route"],
-        "rule": item["rule"],
-        "kind": item["kind"],
-        "runtime_role": item["runtime_role"],
-        "client": item["client"],
-        "policy_hash": item["policy_hash"],
-        "assessment_hash": item["assessment_hash"],
-        "reason_codes": copy.deepcopy(item["reason_codes"]),
-        "post_review_verdict": item["post_review_verdict"],
-        "post_review_changes": item["post_review_changes"],
-        "new_since": _is_recent(wrapped, cursor),
-    }
+    fields = (
+        "proposal_id", "declaration_id", "status", "route", "rule", "kind", "runtime_role",
+        "client", "policy_hash", "assessment_hash", "reason_codes", "post_review_verdict",
+        "post_review_changes",
+    )
+    result = {key: item[key] for key in fields}
+    result["reason_codes"] = copy.deepcopy(result["reason_codes"])
+    result["new_since"] = _is_recent(wrapped, cursor)
+    return result
 
 
 def _digest_relevant_ts(item: Mapping[str, object]) -> str:
@@ -723,13 +579,6 @@ def _add_rates(metrics: dict) -> None:
         metrics["post_review_flagged"] / reviewed if reviewed else 0.0)
 
 
-def _entry(wrapped: object) -> dict:
-    if not isinstance(wrapped, Mapping):
-        return {}
-    event = wrapped.get("entry")
-    return event if isinstance(event, dict) else {}
-
-
 def _nested_mapping(value: object, key: str) -> Mapping[str, object]:
     if not isinstance(value, Mapping):
         return {}
@@ -743,17 +592,6 @@ def _string_list(value: object) -> List[str]:
     if not isinstance(value, (list, tuple)):
         return []
     return [_text(item) for item in value if _text(item)]
-
-
-def _unique(values: Sequence[str]) -> List[str]:
-    seen = set()
-    result = []
-    for value in values:
-        if value in seen:
-            continue
-        seen.add(value)
-        result.append(value)
-    return result
 
 
 def _text(value: object) -> str:

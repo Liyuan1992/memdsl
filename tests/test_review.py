@@ -256,6 +256,43 @@ def test_reject(store, workspace_dir):
     assert len(store.list(status="rejected")) == 1
 
 
+def test_reject_uses_persisted_audit_timestamp_across_clock_boundary(
+    store, workspace_dir, monkeypatch,
+):
+    created = store.create(load_ws(workspace_dir), GOOD_PROPOSAL)
+    times = iter(["2025-01-01T00:00:00+00:00", "2025-01-01T00:00:01+00:00"])
+    monkeypatch.setattr("memdsl.review._now_iso", lambda: next(times))
+    assert store.reject(created["proposal_id"], reason="not durable")["ok"]
+    decision = [e for e in store.audit_entries() if e["action"] == "reject"]
+    assert len(decision) == 1
+    assert store.get(created["proposal_id"]).decided_at == decision[0]["ts"]
+
+
+def test_reject_recovers_original_audit_time_without_new_decision(
+    store, workspace_dir, monkeypatch,
+):
+    import memdsl.review as review_module
+
+    pid = store.create(load_ws(workspace_dir), GOOD_PROPOSAL)["proposal_id"]
+    write = review_module._write_proposal
+
+    def interrupted(_proposal):
+        raise OSError("synthetic interruption after audit")
+
+    monkeypatch.setattr(review_module, "_write_proposal", interrupted)
+    with pytest.raises(OSError, match="synthetic interruption"):
+        store.reject(pid, reason="not durable")
+    original_audit = open(store.audit_path, "rb").read()
+    monkeypatch.setattr(review_module, "_write_proposal", write)
+    monkeypatch.setattr(review_module, "_now_iso", lambda: pytest.fail("new clock read"))
+    assert store.reject(pid, reason="ignored retry reason")["ok"]
+    assert open(store.audit_path, "rb").read() == original_audit
+    decision = [e for e in store.audit_entries() if e["action"] == "reject"]
+    assert len(decision) == 1
+    assert store.get(pid).decided_at == decision[0]["ts"]
+    assert store.get(pid).reject_reason == "not durable"
+
+
 def test_cli_review_roundtrip(workspace_dir, capsys):
     ws_path = str(workspace_dir)
     store = ReviewStore(staging_dir_for([ws_path]))
@@ -973,3 +1010,67 @@ def test_strict_audit_accepts_historical_snapshot_without_embedded_hash(
     _write_audit_entries(store, entries)
 
     assert store.audit_entries(strict=True)[1]["action"] == "route"
+
+
+@pytest.mark.parametrize("checkpoint", ["after_load", "after_validation"])
+@pytest.mark.parametrize("winner_auto", [True, False])
+@pytest.mark.parametrize("outer_policy", [True, False])
+@pytest.mark.parametrize("preloaded", [True, False])
+def test_overlapping_submissions_share_current_proposal(
+    policy_workspace, monkeypatch, checkpoint, winner_auto, outer_policy, preloaded,
+):
+    """A competing approval or pending write must win both locked duplicate checks."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    path = str(policy_workspace)
+    outer = policy_store(policy_workspace)
+    winner = policy_store(policy_workspace)
+    policy = auto_policy()
+    ctx = ProposalContext(client_id="pytest-host")
+    kwargs = {"context": ctx, "policy": policy if outer_policy else None, "write_auto_granted": False}
+    workspace = [path]
+    if preloaded:
+        workspace = Workspace.load([path])
+        kwargs["workspace_paths"] = [path]
+    reached, resume = Event(), Event()
+    method = "audit_entries" if checkpoint == "after_load" else "validate"
+    original = getattr(outer, method)
+
+    def wait_for_winner(*args, **options):
+        result = original(*args, **options)
+        if not reached.is_set():
+            reached.set()
+            assert resume.wait(10)
+        return result
+
+    monkeypatch.setattr(outer, method, wait_for_winner)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(outer.submit, workspace, AUTO_PROPOSAL, **kwargs)
+        try:
+            assert reached.wait(10)
+            first = winner.submit(
+                [path], AUTO_PROPOSAL, policy=policy, context=ctx, write_auto_granted=winner_auto)
+        finally:
+            resume.set()
+        second = future.result(timeout=10)
+    assert first["status"] == ("auto_approved" if winner_auto else "pending_review")
+    assert second["status"] == "no_op"
+    assert second["proposal_id"] == first["proposal_id"]
+    assert len(outer.list("all")) == 1
+    actions = [event["action"] for event in outer.audit_entries(strict=True)]
+    assert actions == ["propose", "route"] + (["approve"] if winner_auto else []) + ["no_op"]
+
+
+@pytest.mark.parametrize("has_current_content", [False, True])
+def test_approved_duplicate_depends_on_current_target(policy_workspace, has_current_content):
+    store = policy_store(policy_workspace)
+    path = str(policy_workspace)
+    result = store.submit([path], AUTO_PROPOSAL, policy=auto_policy(),
+                          context=ProposalContext(client_id="pytest-host"), write_auto_granted=True)
+    assert result["status"] == "auto_approved"
+    if not has_current_content:
+        (policy_workspace / "auto-approved.mem").write_text("module demo\n", encoding="utf-8")
+    retry = store.submit([path], AUTO_PROPOSAL)
+    assert retry["status"] == ("no_op" if has_current_content else "pending_review")
+    assert len(store.list("all")) == (1 if has_current_content else 2)

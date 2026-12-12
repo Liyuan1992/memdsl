@@ -40,15 +40,16 @@ from dataclasses import dataclass
 from typing import List, Optional
 
 from memdsl.compiler import WorkspaceInput, ensure_compiled
-from memdsl.model import EDGE_LIFECYCLE_ACTIONS, Declaration
+from memdsl._wire import _diagnostic_fields, _diagnostic_values
+from memdsl.model import (
+    EDGE_LIFECYCLE_ACTIONS, Declaration, ReviewableSource, _EDGE_STATUSES,
+    _edge_issues, _event_issues,
+)
 
 STALE_STATE_DAYS = 180
 MODULE_MAX_DECLARATIONS = 50
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_EDGE_STATUSES = frozenset({
-    "active", "candidate", "disputed", "quarantined", "retracted", "superseded",
-})
 _GUARD_FIELDS = {
     "when_any", "deny_any", "deny_regex", "require_any", "require_regex",
 }
@@ -62,6 +63,9 @@ class Diagnostic:
     file: str
     line: int
     decl_id: Optional[str] = None
+
+    def as_dict(self) -> dict:
+        return _diagnostic_fields(self)
 
     def render(self) -> str:
         return f"{self.file}:{self.line}: {self.severity}[{self.code}] {self.message}"
@@ -98,6 +102,12 @@ def lint(ws: WorkspaceInput, today: Optional[_dt.date] = None) -> List[Diagnosti
     diags: List[Diagnostic] = []
     known = ws.known_names() | ws.known_symbols()
 
+    def error(item: ReviewableSource, code: str, message: str) -> None:
+        diags.append(Diagnostic(code, "error", message, item.file, item.line, item.id))
+
+    def warn(item: ReviewableSource, code: str, message: str) -> None:
+        diags.append(Diagnostic(code, "warning", message, item.file, item.line, item.id))
+
     # duplicate content (same type+subject+scope+claim)
     seen_content = {}
     for d in ws.declarations:
@@ -106,11 +116,9 @@ def lint(ws: WorkspaceInput, today: Optional[_dt.date] = None) -> List[Diagnosti
             continue
         key = (d.kind, d.subject, d.scope, claim)
         if key in seen_content and seen_content[key].id != d.id:
-            diags.append(Diagnostic(
-                "duplicate_declaration", "warning",
-                f"'{d.id}' duplicates '{seen_content[key].id}' "
-                f"(same type/subject/scope/claim)",
-                d.file, d.line, d.id))
+            warn(d, "duplicate_declaration",
+                 f"'{d.id}' duplicates '{seen_content[key].id}' "
+                 f"(same type/subject/scope/claim)")
         else:
             seen_content.setdefault(key, d)
 
@@ -129,10 +137,8 @@ def lint(ws: WorkspaceInput, today: Optional[_dt.date] = None) -> List[Diagnosti
         descriptor = d.type_descriptor
 
         if descriptor is None:
-            diags.append(Diagnostic(
-                "unknown_memory_type", "error",
-                f"memory type '{d.kind}' is not defined by any loaded schema",
-                d.file, d.line, d.id))
+            error(d, "unknown_memory_type",
+                  f"memory type '{d.kind}' is not defined by any loaded schema")
         else:
             for required in descriptor.required_fields:
                 if _present(d, required):
@@ -145,24 +151,18 @@ def lint(ws: WorkspaceInput, today: Optional[_dt.date] = None) -> List[Diagnosti
                     else f"memory type '{d.kind}' requires field '{required}'"
                 )
                 if required != "evidence" or d.status == "active":
-                    diags.append(Diagnostic(
-                        code, "error", message, d.file, d.line, d.id))
+                    error(d, code, message)
 
             if not descriptor.allow_extra_fields:
                 unknown_fields = sorted(set(d.fields) - descriptor.allowed_fields)
                 for field_name in unknown_fields:
-                    diags.append(Diagnostic(
-                        "unknown_type_field", "error",
-                        f"memory type '{d.kind}' does not allow field '{field_name}'",
-                        d.file, d.line, d.id))
+                    error(d, "unknown_type_field",
+                          f"memory type '{d.kind}' does not allow field '{field_name}'")
 
         # unresolved subject symbol
         subject = d.subject
         if subject and subject not in known:
-            diags.append(Diagnostic(
-                "unresolved_symbol", "error",
-                f"subject '{subject}' is not a declared symbol",
-                d.file, d.line, d.id))
+            error(d, "unresolved_symbol", f"subject '{subject}' is not a declared symbol")
 
         # evidence capability (covers defaults and schemas that prefer a
         # capability over listing evidence in required_fields)
@@ -171,50 +171,36 @@ def lint(ws: WorkspaceInput, today: Optional[_dt.date] = None) -> List[Diagnosti
                 and d.status == "active"
                 and d.evidence is None
                 and "evidence" not in descriptor.required_fields):
-            diags.append(Diagnostic(
-                "missing_evidence", "error",
-                f"active {d.kind} '{d.name}' has no evidence block "
-                f"(use lifecycle.status: candidate for unconfirmed memories)",
-                d.file, d.line, d.id))
+            error(d, "missing_evidence",
+                  f"active {d.kind} '{d.name}' has no evidence block "
+                  f"(use lifecycle.status: candidate for unconfirmed memories)")
 
         # schemas can recommend explicit exceptions for constraints
         if (descriptor is not None
                 and descriptor.has_capability("exceptions_recommended")
                 and "exceptions" not in d.fields):
-            diags.append(Diagnostic(
-                _code(d, "exceptions_recommended", "missing_recommended_exceptions"),
-                "warning",
-                f"constraint '{d.id}' declares no exceptions; confirm it is "
-                f"truly unconditional or add e.g. [user_explicit_override]",
-                d.file, d.line, d.id))
+            warn(d, _code(d, "exceptions_recommended", "missing_recommended_exceptions"),
+                 f"constraint '{d.id}' declares no exceptions; confirm it is "
+                 f"truly unconditional or add e.g. [user_explicit_override]")
 
         # executable compliance guard is a capability, not a hard-coded type
         if "guard" in d.fields:
             guard = d.fields.get("guard")
             if descriptor is not None and not descriptor.has_capability("guardable"):
-                diags.append(Diagnostic(
-                    "unsupported_type_capability", "error",
-                    f"memory type '{d.kind}' does not support guard",
-                    d.file, d.line, d.id))
+                error(d, "unsupported_type_capability",
+                      f"memory type '{d.kind}' does not support guard")
             if not isinstance(guard, dict):
-                diags.append(Diagnostic(
-                    "invalid_guard", "error",
-                    f"memory '{d.id}' guard must be a nested block",
-                    d.file, d.line, d.id))
+                error(d, "invalid_guard", f"memory '{d.id}' guard must be a nested block")
             else:
                 unknown = sorted(set(guard) - _GUARD_FIELDS)
                 if unknown:
-                    diags.append(Diagnostic(
-                        "unknown_guard_field", "warning",
-                        f"memory '{d.id}' guard has unknown field(s): "
-                        f"{', '.join(unknown)}",
-                        d.file, d.line, d.id))
+                    warn(d, "unknown_guard_field",
+                         f"memory '{d.id}' guard has unknown field(s): "
+                         f"{', '.join(unknown)}")
                 if not any(guard.get(key) for key in (
                         "deny_any", "deny_regex", "require_any", "require_regex")):
-                    diags.append(Diagnostic(
-                        "guard_without_rule", "warning",
-                        f"memory '{d.id}' guard has no deny or require condition",
-                        d.file, d.line, d.id))
+                    warn(d, "guard_without_rule",
+                         f"memory '{d.id}' guard has no deny or require condition")
                 for field_name in ("deny_regex", "require_regex"):
                     raw = guard.get(field_name, [])
                     patterns = raw if isinstance(raw, list) else [raw]
@@ -222,21 +208,17 @@ def lint(ws: WorkspaceInput, today: Optional[_dt.date] = None) -> List[Diagnosti
                         try:
                             re.compile(str(pattern))
                         except re.error as exc:
-                            diags.append(Diagnostic(
-                                "invalid_guard_regex", "error",
-                                f"memory '{d.id}' {field_name} pattern "
-                                f"{pattern!r} is invalid: {exc}",
-                                d.file, d.line, d.id))
+                            error(d, "invalid_guard_regex",
+                                  f"memory '{d.id}' {field_name} pattern "
+                                  f"{pattern!r} is invalid: {exc}")
 
         # force policy comes from the type descriptor
         if (descriptor is not None and d.force
                 and descriptor.allowed_forces
                 and d.force not in descriptor.allowed_forces):
-            diags.append(Diagnostic(
-                "type_force_mismatch", "warning",
-                f"memory type '{d.kind}' does not allow force '{d.force}'; "
-                f"allowed: {', '.join(descriptor.allowed_forces)}",
-                d.file, d.line, d.id))
+            warn(d, "type_force_mismatch",
+                 f"memory type '{d.kind}' does not allow force '{d.force}'; "
+                 f"allowed: {', '.join(descriptor.allowed_forces)}")
 
         # temporal lifecycle is also schema-driven
         if (descriptor is not None
@@ -245,210 +227,56 @@ def lint(ws: WorkspaceInput, today: Optional[_dt.date] = None) -> List[Diagnosti
             for field_name in ("as_of", "valid_until"):
                 raw_date = d.lifecycle.get(field_name)
                 if raw_date is not None and _parse_date(raw_date) is None:
-                    diags.append(Diagnostic(
-                        "invalid_lifecycle_date", "error",
-                        f"temporal memory '{d.id}' {field_name} must be an "
-                        "ISO date (YYYY-MM-DD)",
-                        d.file, d.line, d.id))
+                    error(d, "invalid_lifecycle_date",
+                          f"temporal memory '{d.id}' {field_name} must be an "
+                          "ISO date (YYYY-MM-DD)")
             valid_until = _parse_date(d.lifecycle.get("valid_until"))
             as_of = _parse_date(d.lifecycle.get("as_of"))
             stale_code = _code(d, "stale", "stale_memory")
             if valid_until is not None and valid_until < today:
-                diags.append(Diagnostic(
-                    stale_code, "warning",
-                    f"temporal memory '{d.id}' expired on {valid_until.isoformat()}",
-                    d.file, d.line, d.id))
+                warn(d, stale_code,
+                     f"temporal memory '{d.id}' expired on {valid_until.isoformat()}")
             elif as_of is not None and (today - as_of).days > STALE_STATE_DAYS:
-                diags.append(Diagnostic(
-                    stale_code, "warning",
-                    f"temporal memory '{d.id}' as_of {as_of.isoformat()} is older than "
-                    f"{STALE_STATE_DAYS} days; re-confirm or supersede it",
-                    d.file, d.line, d.id))
+                warn(d, stale_code,
+                     f"temporal memory '{d.id}' as_of {as_of.isoformat()} is older than "
+                     f"{STALE_STATE_DAYS} days; re-confirm or supersede it")
             if as_of is None and "as_of" not in d.lifecycle:
-                diags.append(Diagnostic(
-                    stale_code, "warning",
-                    f"temporal memory '{d.id}' has no as_of date",
-                    d.file, d.line, d.id))
+                warn(d, stale_code, f"temporal memory '{d.id}' has no as_of date")
 
         # access policy is part of the universal declaration envelope
         access_key = "access_policy" if "access_policy" in d.fields else "access"
         if access_key in d.fields:
             policy = d.fields.get(access_key)
             if not isinstance(policy, dict):
-                diags.append(Diagnostic(
-                    "invalid_access_policy", "error",
-                    f"memory '{d.id}' access policy must be a nested block",
-                    d.file, d.line, d.id))
+                error(d, "invalid_access_policy",
+                      f"memory '{d.id}' access policy must be a nested block")
             else:
                 allowed_access = {"readers", "writers", "reviewers", "export"}
                 unknown_access = sorted(set(policy) - allowed_access)
                 if unknown_access:
-                    diags.append(Diagnostic(
-                        "unknown_access_policy_field", "warning",
-                        f"memory '{d.id}' access policy has unknown field(s): "
-                        f"{', '.join(unknown_access)}",
-                        d.file, d.line, d.id))
+                    warn(d, "unknown_access_policy_field",
+                         f"memory '{d.id}' access policy has unknown field(s): "
+                         f"{', '.join(unknown_access)}")
 
     # First-class explicit Edges use a reserved core envelope rather than a
     # workspace memory type. They require exact declaration ids and evidence
     # even while candidate because every lifecycle transition is review-gated.
     for edge in ws.explicit_edges:
-        allowed = {
-            "declared_by", "source", "target", "relation", "evidence", "lifecycle", "status",
-            "scope", "access_policy", "access",
-        }
-        for field_name in sorted(set(edge.fields) - allowed):
-            diags.append(Diagnostic(
-                "unknown_edge_field", "error",
-                f"explicit Edge '{edge.id}' does not allow field '{field_name}'",
-                edge.file, edge.line, edge.id))
-        for field_name, value in (
-            ("declared_by", edge.declared_by_ref),
-            ("source", edge.source_ref),
-            ("target", edge.target_ref),
-            ("relation", edge.relation),
-        ):
-            if not value:
-                diags.append(Diagnostic(
-                    f"missing_edge_{field_name}", "error",
-                    f"explicit Edge '{edge.id}' requires field '{field_name}'",
-                    edge.file, edge.line, edge.id))
-        for endpoint_name, endpoint in (
-            ("declared_by", edge.declared_by_ref),
-            ("source", edge.source_ref), ("target", edge.target_ref),
-        ):
-            if endpoint and ":" not in endpoint:
-                diags.append(Diagnostic(
-                    f"edge_{endpoint_name}_requires_full_id", "error",
-                    f"explicit Edge '{edge.id}' {endpoint_name} must be an exact "
-                    "full declaration id (type:name)",
-                    edge.file, edge.line, edge.id))
-        if edge.evidence is None:
-            diags.append(Diagnostic(
-                "missing_edge_evidence", "error",
-                f"explicit Edge '{edge.id}' requires an evidence block",
-                edge.file, edge.line, edge.id))
-        else:
-            for field_name in ("source", "quote"):
-                if not isinstance(edge.evidence.get(field_name), str) or not str(
-                        edge.evidence.get(field_name, "")):
-                    diags.append(Diagnostic(
-                        "invalid_edge_evidence", "error",
-                        f"explicit Edge '{edge.id}' evidence requires non-empty "
-                        f"'{field_name}'",
-                        edge.file, edge.line, edge.id))
-        if not isinstance(edge.fields.get("lifecycle"), dict):
-            diags.append(Diagnostic(
-                "invalid_edge_lifecycle", "error",
-                f"explicit Edge '{edge.id}' requires a lifecycle block",
-                edge.file, edge.line, edge.id))
-        if edge.status not in _EDGE_STATUSES:
-            diags.append(Diagnostic(
-                "invalid_edge_lifecycle", "error",
-                f"explicit Edge '{edge.id}' lifecycle status must be one of "
-                f"{', '.join(sorted(_EDGE_STATUSES))}",
-                edge.file, edge.line, edge.id))
-        raw_access = edge.fields.get(
-            "access_policy", edge.fields.get("access"))
-        if raw_access is not None:
-            if not isinstance(raw_access, dict):
-                diags.append(Diagnostic(
-                    "invalid_edge_access_policy", "error",
-                    f"explicit Edge '{edge.id}' access policy must be a block",
-                    edge.file, edge.line, edge.id))
-            else:
-                unknown_access = sorted(
-                    set(raw_access) - {"readers", "writers", "reviewers"})
-                invalid_access_values = [
-                    key for key, value in raw_access.items()
-                    if not isinstance(value, list)
-                    or any(not isinstance(item, str) for item in value)
-                ]
-                if unknown_access or invalid_access_values:
-                    details = sorted(set(unknown_access + invalid_access_values))
-                    diags.append(Diagnostic(
-                        "invalid_edge_access_policy", "error",
-                        f"explicit Edge '{edge.id}' has invalid access field(s): "
-                        f"{', '.join(details)}",
-                        edge.file, edge.line, edge.id))
+        for code, message in _edge_issues(edge):
+            error(edge, code, message)
         if edge.relation and ws.registry.resolve_edge_relation(edge.relation) is None:
-            diags.append(Diagnostic(
-                "unknown_edge_relation", "error",
-                f"explicit Edge '{edge.id}' uses unregistered relation "
-                f"'{edge.relation}'",
-                edge.file, edge.line, edge.id))
+            error(edge, "unknown_edge_relation",
+                  f"explicit Edge '{edge.id}' uses unregistered relation '{edge.relation}'")
 
     seen_event_ids = set()
     for event in ws.edge_events:
         if event.id in seen_event_ids:
-            diags.append(Diagnostic(
-                "duplicate_edge_event_id", "error",
-                f"edge lifecycle event '{event.id}' is declared more than once",
-                event.file, event.line, event.id))
+            error(event, "duplicate_edge_event_id",
+                  f"edge lifecycle event '{event.id}' is declared more than once")
         seen_event_ids.add(event.id)
-        allowed = {
-            "edge", "action", "event_at", "replacement", "evidence",
-            "lifecycle", "status",
-        }
-        for field_name in sorted(set(event.fields) - allowed):
-            diags.append(Diagnostic(
-                "unknown_edge_event_field", "error",
-                f"edge lifecycle event '{event.id}' does not allow field "
-                f"'{field_name}'",
-                event.file, event.line, event.id))
-        if not event.edge_ref:
-            diags.append(Diagnostic(
-                "missing_edge_event_target", "error",
-                f"edge lifecycle event '{event.id}' requires field 'edge'",
-                event.file, event.line, event.id))
-        if event.action not in EDGE_LIFECYCLE_ACTIONS:
-            diags.append(Diagnostic(
-                "invalid_edge_event_action", "error",
-                f"edge lifecycle event '{event.id}' action must be one of "
-                f"{', '.join(sorted(EDGE_LIFECYCLE_ACTIONS))}",
-                event.file, event.line, event.id))
-        if not event.event_at:
-            diags.append(Diagnostic(
-                "missing_edge_event_at", "error",
-                f"edge lifecycle event '{event.id}' requires event_at",
-                event.file, event.line, event.id))
-        else:
-            try:
-                _dt.datetime.fromisoformat(event.event_at.replace("Z", "+00:00"))
-            except ValueError:
-                diags.append(Diagnostic(
-                    "invalid_edge_event_at", "error",
-                    f"edge lifecycle event '{event.id}' event_at must be ISO-8601",
-                    event.file, event.line, event.id))
-        if event.evidence is None:
-            diags.append(Diagnostic(
-                "missing_edge_event_evidence", "error",
-                f"edge lifecycle event '{event.id}' requires evidence",
-                event.file, event.line, event.id))
-        else:
-            for field_name in ("source", "quote"):
-                if not isinstance(event.evidence.get(field_name), str) or not str(
-                        event.evidence.get(field_name, "")):
-                    diags.append(Diagnostic(
-                        "invalid_edge_event_evidence", "error",
-                        f"edge lifecycle event '{event.id}' evidence requires "
-                        f"non-empty '{field_name}'",
-                        event.file, event.line, event.id))
-        if not isinstance(event.fields.get("lifecycle"), dict):
-            diags.append(Diagnostic(
-                "invalid_edge_event_lifecycle", "error",
-                f"edge lifecycle event '{event.id}' requires a lifecycle block",
-                event.file, event.line, event.id))
-        if event.action == "supersede" and not event.replacement_ref:
-            diags.append(Diagnostic(
-                "missing_edge_replacement", "error",
-                f"edge lifecycle event '{event.id}' supersede requires replacement",
-                event.file, event.line, event.id))
-        if event.status != "active":
-            diags.append(Diagnostic(
-                "inactive_edge_event", "warning",
-                f"edge lifecycle event '{event.id}' is not active and has no effect",
-                event.file, event.line, event.id))
+        for code, message in _event_issues(event):
+            report = warn if code == "inactive_edge_event" else error
+            report(event, code, message)
 
     # module size budget
     per_module = {}
@@ -466,15 +294,8 @@ def lint(ws: WorkspaceInput, today: Optional[_dt.date] = None) -> List[Diagnosti
     # deterministic occurrence ordering puts real workspace source before
     # synthetic proposal markers, so a newly introduced duplicate remains
     # anchored to the proposal and the repair/review lane stays fail-closed.
-    for diagnostic in compiled.diagnostics:
-        diags.append(Diagnostic(
-            diagnostic.code,
-            diagnostic.severity,
-            diagnostic.message,
-            diagnostic.file,
-            diagnostic.line,
-            diagnostic.decl_id,
-        ))
+    for item in compiled.diagnostics:
+        diags.append(Diagnostic(*_diagnostic_values(item)))
 
     return sorted(diags, key=lambda x: (x.file, x.line, x.code, x.message))
 

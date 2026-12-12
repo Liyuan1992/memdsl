@@ -9,16 +9,24 @@ rebuilt from :class:`memdsl.model.Workspace`.
 from __future__ import annotations
 
 import datetime as _dt
+import errno
 import hashlib
 import json
 import os
+import stat as _stat
+from collections import Counter, defaultdict
+from contextlib import ExitStack
+from threading import Lock
+from functools import lru_cache
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
+from memdsl._source_paths import SourceBindings, path_label, source_directories
+from memdsl._wire import digest_json as _digest_json
 from memdsl.lexical import LEXICAL_CONTRACT_VERSION, query_terms
 from memdsl.model import (
-    EDGE_LIFECYCLE_ACTIONS,
+    EDGE_LIFECYCLE_ACTIONS, _EDGE_TRANSITIONS, _edge_issues, _edge_lookup_id, _event_issues,
     Declaration,
     EdgeLifecycleEvent,
     ExplicitEdge,
@@ -168,6 +176,27 @@ EdgeIndex = Mapping[str, Tuple[CompiledEdge, ...]]
 ExplicitEdgeIndex = Mapping[str, Tuple[CompiledExplicitEdge, ...]]
 
 
+def _resolve_reference(reference, occurrences, names) -> ReferenceResolution:
+    if not isinstance(reference, str) or not reference:
+        return ReferenceResolution(str(reference or ""), "not_found")
+    if ":" in reference:
+        candidates = occurrences.get(reference, ())
+        if not candidates:
+            alternatives = names.get(reference.split(":", 1)[1], ())
+            if alternatives:
+                return ReferenceResolution(
+                    reference, "kind_mismatch",
+                    candidate_ids=tuple(item.id for item in alternatives))
+    else:
+        candidates = names.get(reference, ())
+    ids = tuple(item.id for item in candidates)
+    if len(candidates) == 1:
+        return ReferenceResolution(reference, "resolved", candidates[0], ids)
+    if candidates:
+        return ReferenceResolution(reference, "ambiguous", candidate_ids=ids)
+    return ReferenceResolution(reference, "not_found")
+
+
 @dataclass(frozen=True)
 class CompiledWorkspace:
     """Public immutable, rebuildable index handle over one source workspace.
@@ -225,36 +254,7 @@ class CompiledWorkspace:
 
     def resolve_reference(self, reference: str) -> ReferenceResolution:
         """Resolve exact full ids or unique bare names without suffix fallback."""
-        if not isinstance(reference, str) or not reference:
-            return ReferenceResolution(str(reference or ""), "not_found")
-        if ":" in reference:
-            candidates = self.occurrences_by_id.get(reference, ())
-            if not candidates:
-                bare = reference.split(":", 1)[1]
-                mismatched = self.by_name.get(bare, ())
-                if mismatched:
-                    return ReferenceResolution(
-                        reference,
-                        "kind_mismatch",
-                        candidate_ids=tuple(item.id for item in mismatched),
-                    )
-        else:
-            candidates = self.by_name.get(reference, ())
-        candidate_ids = tuple(item.id for item in candidates)
-        if len(candidates) == 1:
-            return ReferenceResolution(
-                reference,
-                "resolved",
-                declaration=candidates[0],
-                candidate_ids=candidate_ids,
-            )
-        if candidates:
-            return ReferenceResolution(
-                reference,
-                "ambiguous",
-                candidate_ids=candidate_ids,
-            )
-        return ReferenceResolution(reference, "not_found")
+        return _resolve_reference(reference, self.occurrences_by_id, self.by_name)
 
     def first_occurrence(self, reference: str) -> Optional[Declaration]:
         """Preserve the v0.6 first-match read behavior through an index.
@@ -309,98 +309,70 @@ def compile_workspace(
     fingerprint = _compiled_fingerprint(workspace, path_list)
     declarations = tuple(workspace.declarations)
 
-    occurrences_by_id: Dict[str, list] = {}
-    by_name: Dict[str, list] = {}
-    by_module: Dict[str, list] = {}
-    by_type: Dict[str, list] = {}
-    by_runtime_role: Dict[str, list] = {}
-    by_status: Dict[str, list] = {}
-    by_subject: Dict[str, list] = {}
-    by_scope: Dict[str, list] = {}
-    aliases: Dict[str, list] = {}
-    lexical_terms: Dict[str, list] = {}
+    postings = {
+        name: defaultdict(list) for name in (
+            "occurrences_by_id", "by_name", "by_module", "by_type", "by_runtime_role",
+            "by_status", "by_subject", "by_scope", "aliases", "lexical_terms")
+    }
+    occurrences_by_id = postings["occurrences_by_id"]
     searchable_declarations = []
+    # Legacy first-occurrence lookup follows source order. Every posting list
+    # instead follows this single canonical traversal, including duplicate IDs.
     first_by_id: Dict[str, Declaration] = {}
     first_by_name: Dict[str, Declaration] = {}
-
     for declaration in declarations:
-        _append(occurrences_by_id, declaration.id, declaration)
-        _append(by_name, declaration.name, declaration)
-        _append(by_module, declaration.module or "", declaration)
-        _append(by_type, declaration.kind, declaration)
-        _append(by_runtime_role, declaration.runtime_role, declaration)
-        _append(by_status, declaration.status, declaration)
-        if declaration.subject:
-            _append(by_subject, declaration.subject, declaration)
-        if declaration.scope:
-            _append(by_scope, declaration.scope, declaration)
         first_by_id.setdefault(declaration.id, declaration)
         first_by_name.setdefault(declaration.name, declaration)
+        occurrences_by_id[declaration.id].append(declaration)
+    ordered = []
+    for identifier in sorted(occurrences_by_id):
+        occurrences = occurrences_by_id[identifier]
+        if len(occurrences) > 1:
+            occurrences.sort(key=_declaration_sort_key)
+        ordered.extend(occurrences)
+    for declaration in ordered:
+        postings["by_name"][declaration.name].append(declaration)
+        postings["by_module"][declaration.module or ""].append(declaration)
+        postings["by_type"][declaration.kind].append(declaration)
+        postings["by_runtime_role"][declaration.runtime_role].append(declaration)
+        postings["by_status"][declaration.status].append(declaration)
+        if declaration.subject:
+            postings["by_subject"][declaration.subject].append(declaration)
+        if declaration.scope:
+            postings["by_scope"][declaration.scope].append(declaration)
         if declaration.runtime_role == "symbol":
             raw_aliases = declaration.fields.get("aliases", [])
             if isinstance(raw_aliases, list):
                 for alias in raw_aliases:
-                    _append(aliases, str(alias).lower(), declaration)
+                    postings["aliases"][str(alias).lower()].append(declaration)
         elif declaration.has_capability("searchable"):
             searchable_declarations.append(declaration)
             for term in dict.fromkeys(query_terms(declaration.searchable_text())):
-                _append(lexical_terms, term, declaration)
+                postings["lexical_terms"][term].append(declaration)
 
-    frozen_occurrences = _freeze_declaration_index(occurrences_by_id)
-    frozen_names = _freeze_declaration_index(by_name)
-    resolved_by_id = MappingProxyType({
-        declaration_id: items[0]
-        for declaration_id, items in frozen_occurrences.items()
-        if len(items) == 1
-    })
+    declaration_indexes = {name: _freeze_index(index) for name, index in postings.items()}
+    frozen_occurrences = declaration_indexes["occurrences_by_id"]
+    frozen_names = declaration_indexes["by_name"]
+    diagnostics: List[CompilationDiagnostic] = []
+    resolved_by_id = _unique_sources(frozen_occurrences, diagnostics, "duplicate_declaration_id")
 
     def resolve(reference: str) -> ReferenceResolution:
-        if ":" in reference:
-            candidates = frozen_occurrences.get(reference, ())
-            if not candidates:
-                bare = reference.split(":", 1)[1]
-                mismatched = frozen_names.get(bare, ())
-                if mismatched:
-                    return ReferenceResolution(
-                        reference,
-                        "kind_mismatch",
-                        candidate_ids=tuple(item.id for item in mismatched),
-                    )
-        else:
-            candidates = frozen_names.get(reference, ())
-        candidate_ids = tuple(item.id for item in candidates)
-        if len(candidates) == 1:
-            return ReferenceResolution(
-                reference,
-                "resolved",
-                declaration=candidates[0],
-                candidate_ids=candidate_ids,
-            )
-        if candidates:
-            return ReferenceResolution(
-                reference,
-                "ambiguous",
-                candidate_ids=candidate_ids,
-            )
-        return ReferenceResolution(reference, "not_found")
+        return _resolve_reference(reference, frozen_occurrences, frozen_names)
 
-    active_symbols_by_name: Dict[str, List[Declaration]] = {}
+    active_symbols_by_name: Dict[str, List[Declaration]] = defaultdict(list)
     for declaration in declarations:
         if (
             declaration.runtime_role == "symbol"
             and declaration.status == "active"
             and declaration.status not in EXCLUDED_STATUSES
         ):
-            _append(active_symbols_by_name, declaration.name, declaration)
-    (
-        uses_by_file,
-        visibility_by_declaration,
-        link_diagnostics,
-    ) = _compile_use_visibility(
+            active_symbols_by_name[declaration.name].append(declaration)
+    uses_by_file, visibility_by_declaration = _compile_use_visibility(
         workspace=workspace,
         declarations=declarations,
-        by_module=by_module,
+        by_module=declaration_indexes["by_module"],
         active_symbols_by_name=active_symbols_by_name,
+        diagnostics=diagnostics,
     )
 
     def visible(source: Declaration, target: Declaration) -> bool:
@@ -415,13 +387,12 @@ def compile_workspace(
             or id(target) in imported_symbols
         )
 
-    outgoing: Dict[str, list] = {}
-    incoming: Dict[str, list] = {}
-    legacy_incoming: Dict[str, list] = {}
+    outgoing: Dict[str, list] = defaultdict(list)
+    incoming: Dict[str, list] = defaultdict(list)
+    legacy_incoming: Dict[str, list] = defaultdict(list)
     source_occurrences = {
         id(declaration): ordinal
-        for ordinal, declaration in enumerate(
-            sorted(declarations, key=_declaration_sort_key))
+        for ordinal, declaration in enumerate(ordered)
     }
     for declaration in declarations:
         ordinal = 0
@@ -436,22 +407,9 @@ def compile_workspace(
                     is_visible = visible(declaration, resolution.declaration)
                     visibility = "visible" if is_visible else "violation"
                     if not is_visible:
-                        severity = (
-                            "error"
-                            if workspace.linking_visibility == "strict"
-                            else "warning"
-                        )
-                        link_diagnostics.append(CompilationDiagnostic(
-                            "visibility_violation",
-                            severity,
-                            f"relation '{relation}' target '{target_ref}' is "
-                            f"outside module '{declaration.module or '(none)'}'; "
-                            "add an exact module or symbol use",
-                            declaration.file,
-                            declaration.line,
-                            declaration.id,
-                            related_ids=(resolution.declaration.id,),
-                        ))
+                        diagnostics.append(_visibility_diagnostic(
+                            workspace, declaration, resolution.declaration,
+                            f"relation '{relation}' target '{target_ref}'", use="module or symbol"))
                         if workspace.linking_visibility == "strict":
                             edge_status = "visibility_violation"
                             target_id = None
@@ -477,9 +435,9 @@ def compile_workspace(
                     record_id=declaration.id,
                     declared_by_id=declaration.id,
                 )
-                _append(outgoing, declaration.id, edge)
+                outgoing[declaration.id].append(edge)
                 if edge.target_id is not None:
-                    _append(incoming, edge.target_id, edge)
+                    incoming[edge.target_id].append(edge)
 
                 # Preserve the v0.6 explain projection without rescanning all
                 # declarations.  Full ids match exactly; bare names fan out to
@@ -493,135 +451,85 @@ def compile_workspace(
                     else frozen_names.get(target_ref, ())
                 )
                 for target_id in dict.fromkeys(item.id for item in legacy_targets):
-                    _append(legacy_incoming, target_id, edge)
+                    legacy_incoming[target_id].append(edge)
                 ordinal += 1
 
-    frozen_outgoing = _freeze_edge_index(outgoing)
-    frozen_incoming = _freeze_edge_index(incoming)
+    frozen_outgoing = _freeze_index(outgoing, _edge_sort_key)
+    frozen_incoming = _freeze_index(incoming, _edge_sort_key)
     all_edges = tuple(
         edge for edges in frozen_outgoing.values() for edge in edges)
-    unique_source_ids = {
-        declaration_id
-        for declaration_id, items in frozen_occurrences.items()
-        if len(items) == 1
-    }
     revision_edges = tuple(
         edge for edge in all_edges
         if RELATION_REGISTRY[edge.relation].acyclic
         if edge.status == "resolved"
-        if edge.source_id in unique_source_ids
+        if edge.source_id in resolved_by_id
     )
-    revision_components = _cyclic_components(revision_edges)
+    revision_cycles = _edges_by_cycle(revision_edges)
     revision_cycle_edge_ids = frozenset(
-        edge.edge_id
-        for component in revision_components
-        for edge in revision_edges
-        if edge.source_id in component and edge.target_id in component
-    )
+        edge.edge_id for group in revision_cycles.values() for edge in group)
 
     active_revision_edges = tuple(
         edge for edge in revision_edges
-        if _is_active_source(edge, resolved_by_id)
+        if resolved_by_id[edge.source_id].status == "active"
+        and resolved_by_id[edge.source_id].status not in EXCLUDED_STATUSES
     )
-    active_cycle_components = _cyclic_components(active_revision_edges)
-    authority_cycle_edge_ids = frozenset(
-        edge.edge_id
-        for component in active_cycle_components
-        for edge in active_revision_edges
-        if edge.source_id in component and edge.target_id in component
-    )
+    if len(active_revision_edges) == len(revision_edges):
+        authority_cycle_edge_ids = revision_cycle_edge_ids
+    else:
+        authority_cycle_edge_ids = frozenset(
+            edge.edge_id for group in _edges_by_cycle(active_revision_edges).values()
+            for edge in group)
     authoritative_supersedes = tuple(
-        edge for edge in all_edges
-        if edge.relation == "supersedes"
-        if edge.status == "resolved"
-        if edge.source_id in unique_source_ids
-        if _is_active_source(edge, resolved_by_id)
-        if edge.edge_id not in authority_cycle_edge_ids
+        edge for edge in active_revision_edges
+        if edge.relation == "supersedes" and edge.edge_id not in authority_cycle_edge_ids
     )
-    (
-        explicit_edges,
-        explicit_edges_by_id,
-        explicit_outgoing,
-        explicit_incoming,
-        authoritative_explicit_edges,
-        edge_events_by_edge,
-        explicit_edge_diagnostics,
-    ) = _compile_explicit_edges(
-        workspace=workspace,
-        resolve=resolve,
-    )
-    link_diagnostics.extend(explicit_edge_diagnostics)
-    subject_routable, subject_diagnostics = _compile_subject_visibility(
+    explicit_indexes = _compile_explicit_edges(
+        workspace=workspace, resolve=resolve, diagnostics=diagnostics)
+    subject_routable = _compile_subject_visibility(
         workspace=workspace,
         declarations=declarations,
         active_symbols_by_name=active_symbols_by_name,
         visible=visible,
+        diagnostics=diagnostics,
     )
-    link_diagnostics.extend(subject_diagnostics)
-    (
-        dialect_mapping_types,
-        dialect_aliases,
-        dialect_targets,
-        dialect_diagnostics,
-    ) = _compile_dialect_mappings(
+    dialect_indexes = _compile_dialect_mappings(
         workspace=workspace,
         declarations=declarations,
         active_symbols_by_name=active_symbols_by_name,
         authoritative_supersedes=authoritative_supersedes,
         visible=visible,
+        diagnostics=diagnostics,
     )
-    link_diagnostics.extend(dialect_diagnostics)
-    diagnostics = _compile_diagnostics(
+    _compile_diagnostics(
         declarations=declarations,
-        occurrences_by_id=frozen_occurrences,
-        resolved_by_id=resolved_by_id,
         edges=all_edges,
-        revision_edges=revision_edges,
-        revision_components=revision_components,
+        revision_cycles=revision_cycles,
         authoritative_supersedes=authoritative_supersedes,
-        additional_diagnostics=tuple(link_diagnostics),
+        diagnostics=diagnostics,
     )
 
     return CompiledWorkspace(
         source_fingerprint=fingerprint,
         declarations=declarations,
-        occurrences_by_id=frozen_occurrences,
         resolved_by_id=resolved_by_id,
-        by_name=frozen_names,
-        by_module=_freeze_declaration_index(by_module),
-        by_type=_freeze_declaration_index(by_type),
-        by_runtime_role=_freeze_declaration_index(by_runtime_role),
-        by_status=_freeze_declaration_index(by_status),
-        by_subject=_freeze_declaration_index(by_subject),
-        by_scope=_freeze_declaration_index(by_scope),
-        aliases=_freeze_declaration_index(aliases),
-        searchable_declarations=tuple(sorted(
-            searchable_declarations, key=_declaration_sort_key)),
-        lexical_terms=_freeze_declaration_index(lexical_terms),
+        **declaration_indexes,
+        searchable_declarations=tuple(searchable_declarations),
         outgoing=frozen_outgoing,
         incoming=frozen_incoming,
         uses_by_file=uses_by_file,
         workspace_schema_version=workspace.schema_version,
         linking_visibility=workspace.linking_visibility,
         enforcement_mode=workspace.enforcement_mode,
-        dialect_mapping_types=dialect_mapping_types,
-        dialect_aliases=dialect_aliases,
-        dialect_targets=dialect_targets,
-        diagnostics=diagnostics,
+        **dialect_indexes,
+        diagnostics=tuple(sorted(diagnostics, key=_diagnostic_sort_key)),
         revision_cycle_edge_ids=revision_cycle_edge_ids,
         authoritative_supersedes=authoritative_supersedes,
-        explicit_edges=explicit_edges,
-        explicit_edges_by_id=explicit_edges_by_id,
-        explicit_outgoing=explicit_outgoing,
-        explicit_incoming=explicit_incoming,
-        authoritative_explicit_edges=authoritative_explicit_edges,
-        edge_events_by_edge=edge_events_by_edge,
+        **explicit_indexes,
         edge_relation_registry=MappingProxyType({
             descriptor.name: descriptor
             for descriptor in workspace.registry.edge_relation_descriptors()
         }),
-        _legacy_incoming=_freeze_edge_index(
-            legacy_incoming, preserve_input_order=True),
+        _legacy_incoming=_freeze_index(legacy_incoming),
         _first_by_id=MappingProxyType(dict(first_by_id)),
         _first_by_name=MappingProxyType(dict(first_by_name)),
         _subject_routable=MappingProxyType(dict(subject_routable)),
@@ -633,59 +541,33 @@ def _compile_explicit_edges(
     *,
     workspace: Workspace,
     resolve,
-) -> tuple:
+    diagnostics: List[CompilationDiagnostic],
+) -> dict:
     """Compile Phase 6 explicit Edges without changing legacy node authority."""
-    diagnostics: List[CompilationDiagnostic] = []
-    occurrences: Dict[str, List[ExplicitEdge]] = {}
+    occurrences: Dict[str, List[ExplicitEdge]] = defaultdict(list)
     for edge in workspace.explicit_edges:
-        occurrences.setdefault(edge.id, []).append(edge)
+        occurrences[edge.id].append(edge)
+    unique_edges = _unique_sources(occurrences, diagnostics, "duplicate_explicit_edge_id",
+                                   order=_source_item_sort_key)
 
-    unique_edges: Dict[str, ExplicitEdge] = {}
-    for edge_id, items in sorted(occurrences.items()):
-        ordered = sorted(items, key=_source_item_sort_key)
-        if len(ordered) == 1:
-            unique_edges[edge_id] = ordered[0]
-            continue
-        first = ordered[0]
-        for duplicate in ordered[1:]:
-            diagnostics.append(CompilationDiagnostic(
-                "duplicate_explicit_edge_id",
-                "error",
-                f"'{edge_id}' already declared at {first.file}:{first.line}",
-                duplicate.file,
-                duplicate.line,
-                edge_id,
-                related_ids=(edge_id,),
-            ))
-
-    event_occurrences: Dict[str, List[EdgeLifecycleEvent]] = {}
-    for event in workspace.edge_events:
-        event_occurrences.setdefault(event.id, []).append(event)
+    event_counts = Counter(event.id for event in workspace.edge_events)
     valid_event_keys = {
         (event.file, event.line, event.id)
         for event in workspace.edge_events
-        if len(event_occurrences[event.id]) == 1
-        if _explicit_edge_event_structurally_valid(event)
+        if event_counts[event.id] == 1
+        if not any(_event_issues(event, authority=True))
     }
 
     def resolve_edge(reference: str) -> Tuple[Optional[str], Tuple[str, ...], str]:
-        raw = str(reference or "")
-        canonical = (
-            raw
-            if raw.startswith("relation_edge:")
-            else f"relation_edge:{raw.split(':', 1)[-1]}"
-        )
-        matches = sorted(
-            [edge_id for edge_id in occurrences if edge_id == canonical]
-        )
-        if len(matches) == 1 and len(occurrences[matches[0]]) == 1:
-            return matches[0], tuple(matches), "resolved"
-        if matches:
-            return None, tuple(matches), "ambiguous"
+        canonical = _edge_lookup_id(reference)
+        if canonical in unique_edges:
+            return canonical, (canonical,), "resolved"
+        if canonical in occurrences:
+            return None, (canonical,), "ambiguous"
         return None, (), "not_found"
 
-    compiled_events: List[CompiledEdgeLifecycleEvent] = []
-    for event in sorted(workspace.edge_events, key=_edge_event_sort_key):
+    events_by_edge: Dict[str, List[CompiledEdgeLifecycleEvent]] = {}
+    for event in workspace.edge_events:
         edge_id, candidates, edge_status = resolve_edge(event.edge_ref)
         replacement_id: Optional[str] = None
         replacement_status = "resolved"
@@ -704,42 +586,28 @@ def _compile_explicit_edges(
             file=event.file,
             line=event.line,
         )
-        compiled_events.append(compiled_event)
+        if edge_id is not None:
+            events_by_edge.setdefault(edge_id, []).append(compiled_event)
         if edge_status != "resolved":
-            diagnostics.append(CompilationDiagnostic(
-                "unresolved_edge_event_target"
+            diagnostics.append(_source_diagnostic(
+                event, "unresolved_edge_event_target"
                 if edge_status == "not_found" else "ambiguous_edge_event_target",
-                "error",
                 f"edge lifecycle event '{event.id}' cannot resolve Edge "
                 f"'{event.edge_ref}'",
-                event.file,
-                event.line,
-                event.id,
-                related_ids=candidates,
-            ))
+                related_ids=candidates))
         if event.action == "supersede" and replacement_status != "resolved":
-            diagnostics.append(CompilationDiagnostic(
-                "unresolved_edge_replacement",
-                "error",
+            diagnostics.append(_source_diagnostic(
+                event, "unresolved_edge_replacement",
                 f"edge lifecycle event '{event.id}' cannot resolve replacement "
-                f"Edge '{event.replacement_ref}'",
-                event.file,
-                event.line,
-                event.id,
-            ))
+                f"Edge '{event.replacement_ref}'"))
 
-    events_by_edge: Dict[str, List[CompiledEdgeLifecycleEvent]] = {}
-    for event in compiled_events:
-        if event.edge_id is not None:
-            events_by_edge.setdefault(event.edge_id, []).append(event)
     frozen_events = MappingProxyType({
-        edge_id: tuple(sorted(events, key=_compiled_edge_event_sort_key))
+        edge_id: _ordered_edge_events(events, valid_event_keys)
         for edge_id, events in sorted(events_by_edge.items())
     })
 
-    compiled: List[CompiledExplicitEdge] = []
-    outgoing: Dict[str, list] = {}
-    incoming: Dict[str, list] = {}
+    outgoing: Dict[str, list] = defaultdict(list)
+    incoming: Dict[str, list] = defaultdict(list)
     by_id: Dict[str, CompiledExplicitEdge] = {}
     for edge_id, edge in sorted(unique_edges.items()):
         source_resolution = resolve(edge.source_ref)
@@ -771,15 +639,10 @@ def _compile_explicit_edges(
                 or event.action not in EDGE_LIFECYCLE_ACTIONS
             ):
                 continue
-            if event.action == "confirm":
-                lifecycle_status = "active"
-            elif event.action == "dispute":
-                lifecycle_status = "disputed"
-            elif event.action == "retract":
-                lifecycle_status = "retracted"
-            elif event.action == "supersede" and event.replacement_id:
-                lifecycle_status = "superseded"
-                lifecycle["superseded_by"] = event.replacement_id
+            if event.action != "supersede" or event.replacement_id:
+                lifecycle_status = _EDGE_TRANSITIONS[event.action]
+                if event.action == "supersede":
+                    lifecycle["superseded_by"] = event.replacement_id
             lifecycle["last_event"] = event.event_id
             lifecycle["last_event_at"] = event.event_at
             applied_events.append(event)
@@ -799,7 +662,7 @@ def _compile_explicit_edges(
             resolution_status == "resolved"
             and lifecycle_status == "active"
             and endpoint_active
-            and _explicit_edge_structurally_valid(edge)
+            and not any(_edge_issues(edge, authority=True))
         )
         item = CompiledExplicitEdge(
             edge_id=edge_id,
@@ -824,7 +687,6 @@ def _compile_explicit_edges(
             candidate_ids=candidates,
             events=tuple(applied_events),
         )
-        compiled.append(item)
         by_id[edge_id] = item
         if resolution_status != "resolved":
             code = {
@@ -839,106 +701,60 @@ def _compile_explicit_edges(
                 "target_kind_mismatch": "edge_target_kind_mismatch",
                 "target_not_found": "unresolved_edge_target",
             }.get(resolution_status, "invalid_explicit_edge")
-            diagnostics.append(CompilationDiagnostic(
-                code,
-                "error",
+            diagnostics.append(_source_diagnostic(
+                edge, code,
                 f"explicit Edge '{edge_id}' could not compile: {resolution_status}",
-                edge.file,
-                edge.line,
-                edge_id,
-                related_ids=candidates,
-            ))
+                related_ids=candidates))
         if authoritative and item.source_id and item.target_id:
-            _append(outgoing, item.source_id, item)
-            _append(incoming, item.target_id, item)
+            outgoing[item.source_id].append(item)
+            incoming[item.target_id].append(item)
 
-    authoritative = tuple(
-        item for item in compiled if item.authoritative)
-    return (
-        tuple(compiled),
-        MappingProxyType(by_id),
-        _freeze_explicit_edge_index(outgoing),
-        _freeze_explicit_edge_index(incoming),
-        authoritative,
-        frozen_events,
-        diagnostics,
-    )
-
-
-def _explicit_edge_structurally_valid(edge: ExplicitEdge) -> bool:
-    allowed = {
-        "declared_by", "source", "target", "relation", "evidence",
-        "lifecycle", "status", "scope", "access_policy", "access",
+    return {
+        "explicit_edges": tuple(by_id.values()),
+        "explicit_edges_by_id": MappingProxyType(by_id),
+        "explicit_outgoing": _freeze_index(outgoing, _compiled_explicit_edge_sort_key),
+        "explicit_incoming": _freeze_index(incoming, _compiled_explicit_edge_sort_key),
+        "authoritative_explicit_edges": tuple(item for item in by_id.values() if item.authoritative),
+        "edge_events_by_edge": frozen_events,
     }
-    if set(edge.fields) - allowed:
-        return False
-    if any(
-        not value or ":" not in value
-        for value in (
-            edge.declared_by_ref, edge.source_ref, edge.target_ref)
-    ):
-        return False
-    lifecycle = edge.fields.get("lifecycle")
-    if not isinstance(lifecycle, dict):
-        return False
-    if edge.status not in {
-        "active", "candidate", "disputed", "quarantined", "retracted",
-        "superseded",
-    }:
-        return False
-    if not _valid_edge_evidence(edge.evidence):
-        return False
-    raw_access = edge.fields.get(
-        "access_policy", edge.fields.get("access"))
-    return _valid_edge_access_policy(raw_access)
 
 
-def _explicit_edge_event_structurally_valid(
-    event: EdgeLifecycleEvent,
-) -> bool:
-    allowed = {
-        "edge", "action", "event_at", "replacement", "evidence",
-        "lifecycle", "status",
-    }
-    if set(event.fields) - allowed:
-        return False
-    if not event.edge_ref or event.action not in EDGE_LIFECYCLE_ACTIONS:
-        return False
-    if not isinstance(event.fields.get("lifecycle"), dict):
-        return False
-    if event.status != "active" or not _valid_edge_evidence(event.evidence):
-        return False
-    try:
-        _dt.datetime.fromisoformat(event.event_at.replace("Z", "+00:00"))
-    except (AttributeError, ValueError):
-        return False
-    if event.action == "supersede" and not event.replacement_ref:
-        return False
-    return True
+def _unique_sources(occurrences, diagnostics, code, *, order=None):
+    """Resolve only unique ids. Report every duplicate against the canonical first occurrence."""
+    unique = {}
+    for identifier, items in occurrences.items():
+        if len(items) == 1:
+            unique[identifier] = items[0]
+            continue
+        ordered = sorted(items, key=order) if order else items
+        first = ordered[0]
+        for duplicate in ordered[1:]:
+            diagnostics.append(_source_diagnostic(
+                duplicate, code, f"'{identifier}' already declared at {first.file}:{first.line}",
+                related_ids=(identifier,)))
+    return MappingProxyType(unique)
 
 
-def _valid_edge_evidence(value) -> bool:
-    return bool(
-        isinstance(value, Mapping)
-        and isinstance(value.get("source"), str)
-        and value.get("source")
-        and isinstance(value.get("quote"), str)
-        and value.get("quote")
-    )
+def _source_diagnostic(source, code, message, *, severity="error", related_ids=()):
+    """Keep diagnostics on the declaring occurrence, including compiled relation sources."""
+    owner_id = source.source_id if isinstance(source, CompiledEdge) else source.id
+    return CompilationDiagnostic(
+        code, severity, message, source.file, source.line, owner_id, related_ids)
 
 
-def _valid_edge_access_policy(value) -> bool:
-    if value is None or value == {}:
-        return True
-    if not isinstance(value, Mapping):
-        return False
-    if set(value) - {"readers", "writers", "reviewers"}:
-        return False
-    return all(
-        isinstance(items, list)
-        and all(isinstance(item, str) for item in items)
-        for items in value.values()
-    )
+def _visibility_diagnostic(workspace, source, target, reference, *, use="symbol"):
+    return _source_diagnostic(
+        source, "visibility_violation",
+        f"{reference} is outside module '{source.module or '(none)'}'; add an exact {use} use",
+        severity="error" if workspace.linking_visibility == "strict" else "warning",
+        related_ids=(target.id,))
+
+
+class _UseContext(NamedTuple):
+    file: str
+    module: str
+    uses: Tuple[str, ...]
+    module_names: Tuple[str, ...]
 
 
 def _compile_use_visibility(
@@ -947,194 +763,84 @@ def _compile_use_visibility(
     declarations: Tuple[Declaration, ...],
     by_module: Mapping[str, Sequence[Declaration]],
     active_symbols_by_name: Mapping[str, Sequence[Declaration]],
-) -> Tuple[
-    Mapping[str, Tuple[UseResolution, ...]],
-    Mapping[int, Tuple[frozenset, frozenset]],
-    List[CompilationDiagnostic],
-]:
-    """Resolve document uses before declaration references are linked."""
-    diagnostics: List[CompilationDiagnostic] = []
-    contexts: Dict[tuple, dict] = {}
+    diagnostics: List[CompilationDiagnostic],
+) -> Tuple[Mapping[str, Tuple[UseResolution, ...]], Mapping[int, Tuple[frozenset, frozenset]]]:
+    """Resolve uses once per document or matching in-memory declaration context."""
+    locations = {}
+    for doc in workspace.documents:
+        ctx = _UseContext(str(doc.file), doc.module or "", tuple(doc.uses),
+                          tuple(s.value for s in doc.module_statements))
+        locations[ctx] = (tuple(s.line for s in doc.use_statements),
+                          tuple(s.line for s in doc.module_statements))
 
-    for document in workspace.documents:
-        key = (
-            str(document.file),
-            document.module or "",
-            tuple(document.uses),
-            tuple(statement.value for statement in document.module_statements),
-        )
-        contexts[key] = {
-            "file": str(document.file),
-            "module": document.module or "",
-            "uses": tuple(document.uses),
-            "use_lines": tuple(
-                statement.line for statement in document.use_statements),
-            "module_statements": tuple(document.module_statements),
-        }
-
+    owners = {}
     for declaration in declarations:
-        key = (
-            str(declaration.file),
-            declaration.module or "",
-            tuple(declaration.uses),
-            tuple(declaration.module_statements),
-        )
-        contexts.setdefault(key, {
-            "file": str(declaration.file),
-            "module": declaration.module or "",
-            "uses": tuple(declaration.uses),
-            "use_lines": tuple(declaration.line for _ in declaration.uses),
-            "module_statements": tuple(
-                _StatementValue(value, declaration.line)
-                for value in declaration.module_statements
-            ),
-        })
+        ctx = _UseContext(str(declaration.file), declaration.module or "",
+                          tuple(declaration.uses), tuple(declaration.module_statements))
+        owners[id(declaration)] = ctx
+        if ctx not in locations:
+            locations[ctx] = ((declaration.line,) * len(ctx.uses),
+                              (declaration.line,) * len(ctx.module_names))
 
-    uses_by_file: Dict[str, List[UseResolution]] = {}
-    context_imports: Dict[tuple, Tuple[frozenset, frozenset]] = {}
+    mode = workspace.linking_visibility
     module_names = {name for name in by_module if name}
-    severity = "error" if workspace.linking_visibility == "strict" else "warning"
+    uses_by_file: Dict[str, List[UseResolution]] = {}
+    context_imports = {}
 
-    for key, context in sorted(contexts.items(), key=lambda item: item[0]):
-        module_statements = context["module_statements"]
-        invalid_multi_module = len(module_statements) > 1
-        if workspace.linking_visibility != "legacy" and invalid_multi_module:
-            statement = module_statements[1]
+    def resolve_use(file: str, target: str, line: int, may_import: bool) -> UseResolution:
+        if mode == "legacy":
+            return UseResolution(target, "recorded", "", file, line)
+
+        module_match = target in module_names
+        symbols = active_symbols_by_name.get(target, ())
+        candidates = [item.id for item in symbols]
+        if module_match:
+            candidates.append(f"module:{target}")
+        candidate_ids = tuple(sorted(candidates))
+        if "*" in target:
+            status, code = "unsupported_wildcard", "unsupported_use_wildcard"
+            message = (f"use target '{target}' uses a wildcard; Phase 4 supports "
+                       "only exact module or active symbol names")
+        elif (module_match and symbols) or len(symbols) > 1:
+            status, code = "ambiguous", "ambiguous_use_target"
+            message = f"use target '{target}' is ambiguous between: " + ", ".join(candidate_ids)
+        elif module_match:
+            return UseResolution(target, "resolved", "module", file, line,
+                                 imported_modules=(target,) if may_import else (),
+                                 candidate_ids=candidate_ids)
+        elif symbols:
+            return UseResolution(target, "resolved", "symbol", file, line,
+                                 imported_symbol_ids=(symbols[0].id,) if may_import else (),
+                                 candidate_ids=candidate_ids)
+        else:
+            status, code = "not_found", "unresolved_use_target"
+            message = f"use target '{target}' is not an exact module or active symbol name"
+        severity = "error" if mode == "strict" else "warning"
+        diagnostics.append(CompilationDiagnostic(
+            code, severity, message, file, line, related_ids=candidate_ids))
+        return UseResolution(target, status, "", file, line, candidate_ids=candidate_ids)
+
+    for ctx, (use_lines, module_lines) in sorted(locations.items()):
+        multiple = len(module_lines) > 1
+        if mode != "legacy" and multiple:
             diagnostics.append(CompilationDiagnostic(
-                "multiple_module_statements",
-                severity,
+                "multiple_module_statements", "error" if mode == "strict" else "warning",
                 "workspace v2 allows at most one module statement per source "
-                "file; split the file or keep one module declaration",
-                context["file"],
-                statement.line,
-            ))
+                "file; split the file or keep one module declaration", ctx.file, module_lines[1]))
+        may_import = not (mode == "strict" and multiple)
+        resolved = uses_by_file.setdefault(ctx.file, [])
+        modules, symbols = set(), set()
+        for i, target in enumerate(ctx.uses):
+            line = use_lines[i] if i < len(use_lines) else 0
+            use = resolve_use(ctx.file, target, line, may_import)
+            resolved.append(use)
+            modules.update(use.imported_modules)
+            if use.imported_symbol_ids:
+                symbols.add(id(active_symbols_by_name[target][0]))
+        context_imports[ctx] = frozenset(modules), frozenset(symbols)
 
-        imported_modules: Set[str] = set()
-        imported_symbols: Set[int] = set()
-        resolutions: List[UseResolution] = []
-        for index, target in enumerate(context["uses"]):
-            line = (
-                context["use_lines"][index]
-                if index < len(context["use_lines"])
-                else 0
-            )
-            if workspace.linking_visibility == "legacy":
-                resolutions.append(UseResolution(
-                    target=target,
-                    status="recorded",
-                    target_kind="",
-                    file=context["file"],
-                    line=line,
-                ))
-                continue
-
-            module_match = target in module_names
-            symbol_matches = tuple(active_symbols_by_name.get(target, ()))
-            candidate_ids = tuple(sorted(
-                ([f"module:{target}"] if module_match else [])
-                + [item.id for item in symbol_matches]
-            ))
-            if "*" in target:
-                status = "unsupported_wildcard"
-                target_kind = ""
-                diagnostics.append(CompilationDiagnostic(
-                    "unsupported_use_wildcard",
-                    severity,
-                    f"use target '{target}' uses a wildcard; Phase 4 supports "
-                    "only exact module or active symbol names",
-                    context["file"],
-                    line,
-                    related_ids=candidate_ids,
-                ))
-            elif (module_match and symbol_matches) or len(symbol_matches) > 1:
-                status = "ambiguous"
-                target_kind = ""
-                diagnostics.append(CompilationDiagnostic(
-                    "ambiguous_use_target",
-                    severity,
-                    f"use target '{target}' is ambiguous between: "
-                    + ", ".join(candidate_ids),
-                    context["file"],
-                    line,
-                    related_ids=candidate_ids,
-                ))
-            elif module_match:
-                status = "resolved"
-                target_kind = "module"
-                if not (
-                    workspace.linking_visibility == "strict"
-                    and invalid_multi_module
-                ):
-                    imported_modules.add(target)
-            elif len(symbol_matches) == 1:
-                status = "resolved"
-                target_kind = "symbol"
-                if not (
-                    workspace.linking_visibility == "strict"
-                    and invalid_multi_module
-                ):
-                    imported_symbols.add(id(symbol_matches[0]))
-            else:
-                status = "not_found"
-                target_kind = ""
-                diagnostics.append(CompilationDiagnostic(
-                    "unresolved_use_target",
-                    severity,
-                    f"use target '{target}' is not an exact module or active "
-                    "symbol name",
-                    context["file"],
-                    line,
-                ))
-            resolutions.append(UseResolution(
-                target=target,
-                status=status,
-                target_kind=target_kind,
-                file=context["file"],
-                line=line,
-                imported_modules=(
-                    (target,)
-                    if target_kind == "module" and target in imported_modules
-                    else ()
-                ),
-                imported_symbol_ids=(
-                    (symbol_matches[0].id,)
-                    if (
-                        target_kind == "symbol"
-                        and len(symbol_matches) == 1
-                        and id(symbol_matches[0]) in imported_symbols
-                    )
-                    else ()
-                ),
-                candidate_ids=candidate_ids,
-            ))
-        uses_by_file.setdefault(context["file"], []).extend(resolutions)
-        context_imports[key] = (
-            frozenset(imported_modules),
-            frozenset(imported_symbols),
-        )
-
-    visibility_by_declaration = {}
-    for declaration in declarations:
-        key = (
-            str(declaration.file),
-            declaration.module or "",
-            tuple(declaration.uses),
-            tuple(declaration.module_statements),
-        )
-        visibility_by_declaration[id(declaration)] = context_imports.get(
-            key, (frozenset(), frozenset()))
-
-    frozen_uses = MappingProxyType({
-        file: tuple(sorted(items, key=_use_sort_key))
-        for file, items in sorted(uses_by_file.items())
-    })
-    return frozen_uses, visibility_by_declaration, diagnostics
-
-
-@dataclass(frozen=True)
-class _StatementValue:
-    value: str
-    line: int
+    visibility = {owner: context_imports[ctx] for owner, ctx in owners.items()}
+    return _freeze_index(uses_by_file, _use_sort_key), visibility
 
 
 def _compile_subject_visibility(
@@ -1143,9 +849,9 @@ def _compile_subject_visibility(
     declarations: Tuple[Declaration, ...],
     active_symbols_by_name: Mapping[str, Sequence[Declaration]],
     visible,
-) -> Tuple[Dict[int, bool], List[CompilationDiagnostic]]:
+    diagnostics: List[CompilationDiagnostic],
+) -> Dict[int, bool]:
     routable: Dict[int, bool] = {}
-    diagnostics: List[CompilationDiagnostic] = []
     for declaration in declarations:
         if not declaration.subject or workspace.linking_visibility == "legacy":
             routable[id(declaration)] = True
@@ -1158,17 +864,10 @@ def _compile_subject_visibility(
         routable[id(declaration)] = (
             is_visible or workspace.linking_visibility != "strict")
         if not is_visible:
-            diagnostics.append(CompilationDiagnostic(
-                "visibility_violation",
-                "error" if workspace.linking_visibility == "strict" else "warning",
-                f"subject '{declaration.subject}' is outside module "
-                f"'{declaration.module or '(none)'}'; add an exact symbol use",
-                declaration.file,
-                declaration.line,
-                declaration.id,
-                related_ids=(candidates[0].id,),
-            ))
-    return routable, diagnostics
+            diagnostics.append(_visibility_diagnostic(
+                workspace, declaration, candidates[0],
+                f"subject '{declaration.subject}'"))
+    return routable
 
 
 def _compile_dialect_mappings(
@@ -1178,21 +877,22 @@ def _compile_dialect_mappings(
     active_symbols_by_name: Mapping[str, Sequence[Declaration]],
     authoritative_supersedes: Tuple[CompiledEdge, ...],
     visible,
-) -> Tuple[
-    Tuple[str, ...],
-    Mapping[str, Tuple[str, ...]],
-    Mapping[str, Tuple[str, ...]],
-    List[CompilationDiagnostic],
-]:
+    diagnostics: List[CompilationDiagnostic],
+) -> dict:
     mapping_types = tuple(sorted(
         descriptor.name
         for descriptor in workspace.registry.descriptors()
         if descriptor.has_capability("dialect_mapping")
     ))
-    diagnostics: List[CompilationDiagnostic] = []
+    dialect_aliases: Dict[str, Tuple[str, ...]] = {}
+    dialect_targets: Dict[str, Tuple[str, ...]] = {}
+    indexes = {
+        "dialect_mapping_types": mapping_types,
+        "dialect_aliases": MappingProxyType(dialect_aliases),
+        "dialect_targets": MappingProxyType(dialect_targets),
+    }
     if not mapping_types:
-        return (
-            (), MappingProxyType({}), MappingProxyType({}), diagnostics)
+        return indexes
 
     superseded_ids = {
         edge.target_id for edge in authoritative_supersedes if edge.target_id}
@@ -1239,55 +939,33 @@ def _compile_dialect_mappings(
             or not valid_phrases
             or declaration.evidence is None
         ):
-            diagnostics.append(CompilationDiagnostic(
-                "invalid_dialect_mapping",
-                "error",
+            diagnostics.append(_source_diagnostic(
+                declaration, "invalid_dialect_mapping",
                 f"dialect mapping '{declaration.id}' requires a non-empty "
                 "string target, a non-empty list of string phrases, and an "
-                "evidence block",
-                declaration.file,
-                declaration.line,
-                declaration.id,
-            ))
+                "evidence block"))
             continue
         if polarity != "positive":
-            diagnostics.append(CompilationDiagnostic(
-                "unsupported_dialect_polarity",
-                "error",
+            diagnostics.append(_source_diagnostic(
+                declaration, "unsupported_dialect_polarity",
                 f"dialect mapping '{declaration.id}' uses unsupported polarity "
-                f"'{polarity}'; Phase 4 supports only positive mappings",
-                declaration.file,
-                declaration.line,
-                declaration.id,
-            ))
+                f"'{polarity}'; Phase 4 supports only positive mappings"))
             continue
         target_name = target.strip()
         target_candidates = tuple(active_symbols_by_name.get(target_name, ()))
         if len(target_candidates) != 1:
-            diagnostics.append(CompilationDiagnostic(
-                "invalid_dialect_mapping",
-                "error",
+            diagnostics.append(_source_diagnostic(
+                declaration, "invalid_dialect_mapping",
                 f"dialect mapping '{declaration.id}' target '{target_name}' "
                 "must resolve to exactly one active symbol name",
-                declaration.file,
-                declaration.line,
-                declaration.id,
-                related_ids=tuple(sorted(item.id for item in target_candidates)),
-            ))
+                related_ids=tuple(sorted(item.id for item in target_candidates))))
             continue
         target_declaration = target_candidates[0]
         is_visible = visible(declaration, target_declaration)
         if workspace.linking_visibility != "legacy" and not is_visible:
-            diagnostics.append(CompilationDiagnostic(
-                "visibility_violation",
-                "error" if workspace.linking_visibility == "strict" else "warning",
-                f"dialect target '{target_name}' is outside module "
-                f"'{declaration.module or '(none)'}'; add an exact symbol use",
-                declaration.file,
-                declaration.line,
-                declaration.id,
-                related_ids=(target_declaration.id,),
-            ))
+            diagnostics.append(_visibility_diagnostic(
+                workspace, declaration, target_declaration,
+                f"dialect target '{target_name}'"))
         route_allowed = bool(
             declaration.status == "active"
             and declaration.status not in EXCLUDED_STATUSES
@@ -1304,8 +982,6 @@ def _compile_dialect_mappings(
             mapping_targets.setdefault(phrase, set()).add(target_name)
             mapping_sources.setdefault(phrase, []).append(declaration)
 
-    dialect_aliases: Dict[str, Tuple[str, ...]] = {}
-    dialect_targets: Dict[str, Tuple[str, ...]] = {}
     for phrase in sorted(mapping_targets):
         mapped = set(mapping_targets[phrase])
         routing_targets = mapped | direct_routing.get(phrase, set())
@@ -1316,16 +992,11 @@ def _compile_dialect_mappings(
             related = tuple(sorted(routing_targets))
             for declaration in sorted(
                 mapping_sources[phrase], key=_declaration_sort_key):
-                diagnostics.append(CompilationDiagnostic(
-                    "ambiguous_dialect_mapping",
-                    "warning",
+                diagnostics.append(_source_diagnostic(
+                    declaration, "ambiguous_dialect_mapping",
                     f"dialect phrase '{phrase}' maps to multiple active symbols: "
                     + ", ".join(related),
-                    declaration.file,
-                    declaration.line,
-                    declaration.id,
-                    related_ids=related,
-                ))
+                    severity="warning", related_ids=related))
             if not private_conflict:
                 dialect_targets[phrase] = tuple(sorted(public_targets))
             continue
@@ -1333,119 +1004,54 @@ def _compile_dialect_mappings(
         dialect_aliases[phrase] = target_tuple
         dialect_targets[phrase] = target_tuple
 
-    return (
-        mapping_types,
-        MappingProxyType(dialect_aliases),
-        MappingProxyType(dialect_targets),
-        diagnostics,
-    )
+    return indexes
 
 
 def _compile_diagnostics(
     *,
     declarations: Tuple[Declaration, ...],
-    occurrences_by_id: DeclarationIndex,
-    resolved_by_id: Mapping[str, Declaration],
     edges: Tuple[CompiledEdge, ...],
-    revision_edges: Tuple[CompiledEdge, ...],
-    revision_components: Tuple[frozenset, ...],
+    revision_cycles: Mapping[frozenset, List[CompiledEdge]],
     authoritative_supersedes: Tuple[CompiledEdge, ...],
-    additional_diagnostics: Tuple[CompilationDiagnostic, ...] = (),
-) -> Tuple[CompilationDiagnostic, ...]:
-    diagnostics = list(additional_diagnostics)
-
-    for declaration_id, occurrences in occurrences_by_id.items():
-        if len(occurrences) < 2:
-            continue
-        first = occurrences[0]
-        for duplicate in occurrences[1:]:
-            diagnostics.append(CompilationDiagnostic(
-                "duplicate_declaration_id",
-                "error",
-                f"'{declaration_id}' already declared at {first.file}:{first.line}",
-                duplicate.file,
-                duplicate.line,
-                declaration_id,
-                related_ids=(declaration_id,),
-            ))
-
+    diagnostics: List[CompilationDiagnostic],
+) -> None:
     for declaration in declarations:
         raw_relations = declaration.fields.get("relations")
         if not isinstance(raw_relations, dict):
             continue
         for relation in sorted(set(raw_relations) - set(RELATION_REGISTRY)):
-            diagnostics.append(CompilationDiagnostic(
-                "unknown_relation",
-                "error",
-                f"memory '{declaration.id}' uses unknown relation '{relation}'",
-                declaration.file,
-                declaration.line,
-                declaration.id,
-            ))
+            diagnostics.append(_source_diagnostic(
+                declaration, "unknown_relation",
+                f"memory '{declaration.id}' uses unknown relation '{relation}'"))
 
     for edge in edges:
-        if edge.status == "resolved":
+        if edge.status in {"resolved", "visibility_violation"}:
             continue
-        if edge.status == "ambiguous":
-            candidates = ", ".join(sorted(set(edge.candidate_ids)))
-            diagnostics.append(CompilationDiagnostic(
-                "ambiguous_relation_target",
-                "error",
-                f"relation '{edge.relation}' target '{edge.target_ref}' is ambiguous"
-                + (f": {candidates}" if candidates else ""),
-                edge.file,
-                edge.line,
-                edge.source_id,
-                related_ids=tuple(sorted(set(edge.candidate_ids))),
-            ))
-        elif edge.status == "kind_mismatch":
-            candidates = ", ".join(sorted(set(edge.candidate_ids)))
-            diagnostics.append(CompilationDiagnostic(
-                "relation_target_kind_mismatch",
-                "error",
-                f"relation '{edge.relation}' target '{edge.target_ref}' has the "
-                f"wrong type prefix; available target(s): {candidates}",
-                edge.file,
-                edge.line,
-                edge.source_id,
-                related_ids=tuple(sorted(set(edge.candidate_ids))),
-            ))
-        elif edge.status == "visibility_violation":
-            continue
+        related = ()
+        target = f"relation '{edge.relation}' target '{edge.target_ref}'"
+        if edge.status in {"ambiguous", "kind_mismatch"}:
+            related = tuple(sorted(set(edge.candidate_ids)))
+            candidates = ", ".join(related)
+            if edge.status == "ambiguous":
+                code = "ambiguous_relation_target"
+                message = f"{target} is ambiguous" + (f": {candidates}" if candidates else "")
+            else:
+                code = "relation_target_kind_mismatch"
+                message = f"{target} has the wrong type prefix; available target(s): {candidates}"
         else:
-            diagnostics.append(CompilationDiagnostic(
-                "unresolved_symbol",
-                "error",
-                f"relation '{edge.relation}' points to unknown declaration "
-                f"'{edge.target_ref}'",
-                edge.file,
-                edge.line,
-                edge.source_id,
-            ))
+            code = "unresolved_symbol"
+            message = f"relation '{edge.relation}' points to unknown declaration '{edge.target_ref}'"
+        diagnostics.append(_source_diagnostic(edge, code, message, related_ids=related))
 
-    component_by_node = {
-        node: component
-        for component in revision_components
-        for node in component
-    }
-    cycle_paths = {
-        component: _canonical_cycle_path(component, revision_edges)
-        for component in revision_components
-    }
-    for edge in revision_edges:
-        component = component_by_node.get(edge.source_id)
-        if component is None or edge.target_id not in component:
-            continue
-        path = cycle_paths[component]
-        diagnostics.append(CompilationDiagnostic(
-            "revision_cycle",
-            "error",
-            "revision relation cycle detected: " + " -> ".join(path),
-            edge.file,
-            edge.line,
-            edge.source_id,
-            related_ids=tuple(path[:-1]),
-        ))
+    for component, edges_in_cycle in revision_cycles.items():
+        path = _canonical_cycle_path(component, edges_in_cycle)
+        message = "revision relation cycle detected: " + " -> ".join(path)
+        related = path[:-1]
+        for edge in edges_in_cycle:
+            diagnostics.append(_source_diagnostic(
+                edge, "revision_cycle",
+                message,
+                related_ids=related))
 
     successors_by_target: Dict[str, Dict[str, CompiledEdge]] = {}
     for edge in authoritative_supersedes:
@@ -1459,138 +1065,159 @@ def _compile_diagnostics(
         successor_ids = tuple(sorted(successors))
         for source_id in successor_ids:
             edge = successors[source_id]
-            diagnostics.append(CompilationDiagnostic(
-                "supersedes_fork",
-                "warning",
+            diagnostics.append(_source_diagnostic(
+                edge, "supersedes_fork",
                 f"'{target_id}' is superseded by multiple active declarations: "
                 + ", ".join(successor_ids),
-                edge.file,
-                edge.line,
-                source_id,
-                related_ids=(target_id,) + successor_ids,
-            ))
-
-    return tuple(sorted(diagnostics, key=_diagnostic_sort_key))
+                severity="warning", related_ids=(target_id,) + successor_ids))
 
 
-def _is_active_source(
-    edge: CompiledEdge,
-    resolved_by_id: Mapping[str, Declaration],
-) -> bool:
-    source = resolved_by_id.get(edge.source_id)
-    return bool(
-        source is not None
-        and source.status == "active"
-        and source.status not in EXCLUDED_STATUSES
-    )
+def _postorder(root, adjacency, visited):
+    """Yield each reachable node once, after all unvisited descendants."""
+    visited.add(root)
+    stack = [(root, iter(adjacency.get(root, ())))]
+    while stack:
+        node, neighbors = stack[-1]
+        for neighbor in neighbors:
+            if neighbor not in visited:
+                visited.add(neighbor)
+                stack.append((neighbor, iter(adjacency.get(neighbor, ()))))
+                break
+        else:
+            stack.pop()
+            yield node
 
 
 def _cyclic_components(
     edges: Tuple[CompiledEdge, ...],
 ) -> Tuple[frozenset, ...]:
     """Return deterministic strongly connected components that contain a cycle."""
-    adjacency: Dict[str, set] = {}
-    reverse: Dict[str, set] = {}
-    nodes = set()
-    self_loops = set()
+    outgoing = defaultdict(set)
+    incoming = defaultdict(set)
     for edge in edges:
-        if edge.target_id is None:
-            continue
-        nodes.update((edge.source_id, edge.target_id))
-        adjacency.setdefault(edge.source_id, set()).add(edge.target_id)
-        reverse.setdefault(edge.target_id, set()).add(edge.source_id)
-        if edge.source_id == edge.target_id:
-            self_loops.add(edge.source_id)
-
-    ordered_adjacency = {
-        node: tuple(sorted(adjacency.get(node, ()))) for node in nodes}
-    ordered_reverse = {
-        node: tuple(sorted(reverse.get(node, ()))) for node in nodes}
+        if edge.target_id is not None:
+            outgoing[edge.source_id].add(edge.target_id)
+            incoming[edge.target_id].add(edge.source_id)
 
     visited = set()
-    finish = []
-    for root in sorted(nodes):
-        if root in visited:
-            continue
-        visited.add(root)
-        stack = [(root, 0)]
-        while stack:
-            node, index = stack[-1]
-            neighbors = ordered_adjacency[node]
-            if index < len(neighbors):
-                neighbor = neighbors[index]
-                stack[-1] = (node, index + 1)
-                if neighbor not in visited:
-                    visited.add(neighbor)
-                    stack.append((neighbor, 0))
-                continue
-            finish.append(node)
-            stack.pop()
+    finished = []
+    for root in outgoing:
+        if root not in visited:
+            finished.extend(_postorder(root, outgoing, visited))
 
-    assigned = set()
+    visited.clear()
     components = []
-    for root in reversed(finish):
-        if root in assigned:
-            continue
-        component = set()
-        stack = [root]
-        assigned.add(root)
-        while stack:
-            node = stack.pop()
-            component.add(node)
-            for neighbor in reversed(ordered_reverse[node]):
-                if neighbor not in assigned:
-                    assigned.add(neighbor)
-                    stack.append(neighbor)
-        if len(component) > 1 or any(node in self_loops for node in component):
-            components.append(frozenset(component))
+    for root in reversed(finished):
+        if root not in visited:
+            component = frozenset(_postorder(root, incoming, visited))
+            if len(component) > 1 or root in outgoing.get(root, ()):
+                components.append(component)
     return tuple(sorted(components, key=lambda item: tuple(sorted(item))))
+
+
+def _edges_by_cycle(edges: Tuple[CompiledEdge, ...]) -> Dict[frozenset, List[CompiledEdge]]:
+    groups = {component: [] for component in _cyclic_components(edges)}
+    owner = {node: component for component in groups for node in component}
+    for edge in edges:
+        component = owner.get(edge.source_id)
+        if component is not None and edge.target_id in component:
+            groups[component].append(edge)
+    return groups
 
 
 def _canonical_cycle_path(
     component: frozenset,
-    edges: Tuple[CompiledEdge, ...],
+    edges: Sequence[CompiledEdge],
 ) -> Tuple[str, ...]:
-    adjacency: Dict[str, set] = {}
+    adjacency = defaultdict(set)
     for edge in edges:
-        if edge.target_id is None:
-            continue
-        if edge.source_id in component and edge.target_id in component:
-            adjacency.setdefault(edge.source_id, set()).add(edge.target_id)
+        if edge.target_id is not None and edge.source_id in component and edge.target_id in component:
+            adjacency[edge.source_id].add(edge.target_id)
     start = min(component)
-    if start in adjacency.get(start, set()):
+    if start in adjacency[start]:
         return (start, start)
 
-    ordered = {
-        node: tuple(sorted(adjacency.get(node, ()))) for node in component}
-    path = [start]
-    in_path = {start}
-    stack = [(start, 0)]
+    # A finished vertex has no route to start except through a still-active
+    # ancestor. Revisiting it cannot yield an earlier simple cycle.
+    visited = {start}
+    stack = [(start, iter(sorted(adjacency[start])))]
     while stack:
-        node, index = stack[-1]
-        neighbors = ordered[node]
-        if index >= len(neighbors):
+        _, neighbors = stack[-1]
+        for neighbor in neighbors:
+            if neighbor == start:
+                return tuple(node for node, _ in stack) + (start,)
+            if neighbor not in visited:
+                visited.add(neighbor)
+                stack.append((neighbor, iter(sorted(adjacency[neighbor]))))
+                break
+        else:
             stack.pop()
-            in_path.remove(path.pop())
-            continue
-        neighbor = neighbors[index]
-        stack[-1] = (node, index + 1)
-        if neighbor == start:
-            return tuple(path + [start])
-        if neighbor in in_path:
-            continue
-        path.append(neighbor)
-        in_path.add(neighbor)
-        stack.append((neighbor, 0))
     # Strong connectivity guarantees a cycle through start.  This fallback is
     # defensive and deterministic if an inconsistent edge set reaches here.
     return tuple(sorted(component)) + (min(component),)
+
+
+_SOURCE_WORKERS = 4
+_SOURCE_PARALLEL_THRESHOLD = 128
+_source_pool_gate = Lock()
+
+
+def _source_mapper(scope):
+    """Share workers only across phases of this read and join them before returning."""
+    pool = None
+
+    def map_files(operation, paths):
+        nonlocal pool
+        if pool is None:
+            if not _source_pool_gate.acquire(blocking=False):
+                return list(map(operation, paths))
+            scope.callback(_source_pool_gate.release)
+            try:
+                from concurrent.futures import ThreadPoolExecutor
+                pool = ThreadPoolExecutor(max_workers=_SOURCE_WORKERS)
+            except (ImportError, RuntimeError):
+                return list(map(operation, paths))
+            scope.enter_context(pool)
+
+        def batch(start):
+            return list(map(operation, paths[start:start + width]))
+
+        width = (len(paths) + _SOURCE_WORKERS - 1) // _SOURCE_WORKERS
+        submitted = []
+        try:
+            for start in range(0, len(paths), width):
+                submitted.append(pool.submit(batch, start))
+        except RuntimeError:
+            # Joining already started batches keeps retries from overlapping.
+            from concurrent.futures import wait
+            wait(submitted)
+            return list(map(operation, paths))
+        return [value for future in submitted for value in future.result()]
+
+    return map_files
+
+
+_final_path = getattr(os.path, "_getfinalpathname", None)
+
+
+def _canonical_local_path(path):
+    """Resolve again on every call. For an already canonical DOS path, the
+    second namespace check in ntpath.realpath would reopen the same spelling.
+    """
+    if _final_path and type(path) is str and path[1:3] == ":\\":
+        try:
+            if _final_path(path) == "\\\\?\\" + path:
+                return path
+        except (OSError, ValueError):
+            pass
+    return os.path.realpath(path)
 
 
 def source_state_signature(
     paths: Sequence[str],
     *,
     extra_schema_files: Sequence[str] = (),
+    parallel_reads: bool = False,
 ) -> str:
     """Hash path, stat, and content state for safe in-process reloads.
 
@@ -1598,24 +1225,53 @@ def source_state_signature(
     detects same-size changes whose timestamp was restored.  File membership
     and root-relative labels detect additions, deletions, and renames.
     """
+    with ExitStack() as scope:
+        mapper = _source_mapper(scope) if parallel_reads else None
+        return _read_source_signature(paths, extra_schema_files, mapper)
+
+
+def _read_source_signature(paths, extra_schema_files, mapper):
     normalized = _normalized_paths(paths)
-    files = _source_input_files(normalized, extra_schema_files)
-    entries = []
+    bindings = SourceBindings()
+    files = _source_input_files(normalized, extra_schema_files, bindings, mapper=mapper)
     roots = _roots_for_paths(normalized)
-    for path in sorted(files, key=_path_sort_key):
-        label = _fingerprint_label(path, roots)
+
+    def inspect_file(path, parallel=False):
+        label = (_label_for_resolved_path(_canonical_local_path(path), roots) if parallel
+                 else _fingerprint_label(path, roots))
         try:
             stat = os.stat(path)
-            with open(path, "rb") as handle:
-                digest = hashlib.sha256(handle.read()).hexdigest()
-            entries.append({
+            if parallel and not _stat.S_ISREG(stat.st_mode):
+                return None
+            # Parallel reads use bounded chunks directly on the regular file.
+            with open(path, "rb", buffering=0 if parallel else -1) as handle:
+                if not parallel:
+                    digest = hashlib.sha256(handle.read())
+                else:
+                    digest = hashlib.sha256()
+                    for chunk in iter(lambda: handle.read(131072), b""):
+                        digest.update(chunk)
+            return {
                 "path": label,
                 "mtime_ns": stat.st_mtime_ns,
                 "size": stat.st_size,
-                "sha256": digest,
-            })
-        except OSError:
-            entries.append({"path": label, "missing": True})
+                "sha256": digest.hexdigest(),
+            }
+        except OSError as exc:
+            if parallel and exc.errno in (errno.EMFILE, errno.ENFILE):
+                return None
+            return {"path": label, "missing": True}
+
+    ordered = sorted(files, key=_path_sort_key)
+    if mapper is not None and len(ordered) >= _SOURCE_PARALLEL_THRESHOLD:
+        entries = mapper(lambda path: inspect_file(path, parallel=True), ordered)
+        # Recheck descriptor exhaustion and special files on the calling thread.
+        for i, entry in enumerate(entries):
+            if entry is None:
+                entries[i] = inspect_file(ordered[i])
+    else:
+        entries = list(map(inspect_file, ordered))
+    entries.extend(bindings.entries(normalized))
     return _digest_json({
         "compiler_contract": COMPILER_CONTRACT_VERSION,
         "entries": entries,
@@ -1648,68 +1304,38 @@ def _compiled_fingerprint(workspace: Workspace, paths: Sequence[str]) -> str:
     return _digest_json(payload)
 
 
+def _fingerprint_sources(sources, *, declarations: bool = False) -> list:
+    records = []
+    for source in sources:
+        item = {
+            "kind": source.kind,
+            "name": source.name,
+            "module": source.module,
+            "file": str(source.file).replace("\\", "/"),
+            "line": source.line,
+            "fields": _json_safe(source.fields),
+        }
+        if declarations:
+            item["uses"] = list(source.uses)
+            item["module_statements"] = list(source.module_statements)
+        records.append(item)
+    return sorted(records, key=lambda item: (
+        item["kind"] if declarations else "",
+        item["name"], item["file"], item["line"],
+        json.dumps(item["fields"], ensure_ascii=False, sort_keys=True),
+    ))
+
+
+def _fingerprint_descriptors(descriptors) -> list:
+    records = []
+    for descriptor in descriptors:
+        item = descriptor.as_dict()
+        item.pop("source", None)
+        records.append(_json_safe(item))
+    return sorted(records, key=lambda item: str(item.get("name", "")))
+
+
 def _in_memory_workspace_payload(workspace: Workspace) -> dict:
-    declarations = []
-    for declaration in workspace.declarations:
-        declarations.append({
-            "kind": declaration.kind,
-            "name": declaration.name,
-            "module": declaration.module,
-            "uses": list(declaration.uses),
-            "module_statements": list(declaration.module_statements),
-            "file": str(declaration.file).replace("\\", "/"),
-            "line": declaration.line,
-            "fields": _json_safe(declaration.fields),
-        })
-    declarations.sort(key=lambda item: (
-        item["kind"],
-        item["name"],
-        item["file"],
-        item["line"],
-        json.dumps(item["fields"], ensure_ascii=False, sort_keys=True),
-    ))
-    descriptors = []
-    for descriptor in workspace.registry.descriptors():
-        item = descriptor.as_dict()
-        item.pop("source", None)
-        descriptors.append(_json_safe(item))
-    descriptors.sort(key=lambda item: str(item.get("name", "")))
-    edge_relations = []
-    for descriptor in workspace.registry.edge_relation_descriptors():
-        item = descriptor.as_dict()
-        item.pop("source", None)
-        edge_relations.append(_json_safe(item))
-    edge_relations.sort(key=lambda item: str(item.get("name", "")))
-    source_edges = [
-        {
-            "kind": edge.kind,
-            "name": edge.name,
-            "module": edge.module,
-            "file": str(edge.file).replace("\\", "/"),
-            "line": edge.line,
-            "fields": _json_safe(edge.fields),
-        }
-        for edge in workspace.explicit_edges
-    ]
-    source_edges.sort(key=lambda item: (
-        item["name"], item["file"], item["line"],
-        json.dumps(item["fields"], ensure_ascii=False, sort_keys=True),
-    ))
-    edge_events = [
-        {
-            "kind": event.kind,
-            "name": event.name,
-            "module": event.module,
-            "file": str(event.file).replace("\\", "/"),
-            "line": event.line,
-            "fields": _json_safe(event.fields),
-        }
-        for event in workspace.edge_events
-    ]
-    edge_events.sort(key=lambda item: (
-        item["name"], item["file"], item["line"],
-        json.dumps(item["fields"], ensure_ascii=False, sort_keys=True),
-    ))
     documents = []
     declaration_files = {str(item.file) for item in workspace.declarations}
     for document in workspace.documents:
@@ -1740,16 +1366,16 @@ def _in_memory_workspace_payload(workspace: Workspace) -> dict:
         "workspace_schema_version": workspace.schema_version,
         "linking_visibility": workspace.linking_visibility,
         "enforcement_mode": workspace.enforcement_mode,
-        "declarations": declarations,
+        "declarations": _fingerprint_sources(workspace.declarations, declarations=True),
         "documents": documents,
-        "types": descriptors,
+        "types": _fingerprint_descriptors(workspace.registry.descriptors()),
     }
     if workspace.explicit_edges_enabled:
         payload.update({
             "explicit_edges_enabled": True,
-            "explicit_edges": source_edges,
-            "edge_events": edge_events,
-            "edge_relations": edge_relations,
+            "explicit_edges": _fingerprint_sources(workspace.explicit_edges),
+            "edge_events": _fingerprint_sources(workspace.edge_events),
+            "edge_relations": _fingerprint_descriptors(workspace.registry.edge_relation_descriptors()),
         })
     return payload
 
@@ -1757,25 +1383,35 @@ def _in_memory_workspace_payload(workspace: Workspace) -> dict:
 def _source_input_files(
     paths: Sequence[str],
     extra_schema_files: Sequence[str],
+    bindings=None,
+    *,
+    mapper=None,
 ) -> set:
+    canonicalize = _canonical_local_path if mapper is not None else os.path.realpath
+
+    def resolve(path):
+        target = canonicalize(path)
+        return bindings.record(path, target) if bindings is not None else target
     files = set()
     manifests = set()
     for path in paths:
         if os.path.isdir(path):
-            for root, dirs, names in os.walk(path):
-                dirs[:] = sorted(dirs)
-                for name in sorted(names):
-                    candidate = os.path.realpath(os.path.join(root, name))
-                    if name.endswith(".mem"):
-                        files.add(candidate)
+            for root, _dirs, names in source_directories(path, parallel_reads=mapper is not None):
+                members = [os.path.join(root, name) for name in names if name.endswith(".mem")]
+                if mapper is not None and len(members) >= _SOURCE_PARALLEL_THRESHOLD:
+                    resolved = mapper(_canonical_local_path, members)
+                    files.update(resolved)
+                    if bindings is not None:
+                        for member, target in zip(members, resolved):
+                            bindings.record(member, target)
+                else:
+                    files.update(map(resolve, members))
             manifest = os.path.join(path, "memdsl.json")
         else:
-            if path.endswith(".mem"):
-                files.add(os.path.realpath(path))
+            files.add(resolve(path))
             manifest = os.path.join(os.path.dirname(path), "memdsl.json")
         if os.path.isfile(manifest):
-            manifest = os.path.realpath(manifest)
-            files.add(manifest)
+            files.add(resolve(manifest))
             manifests.add(manifest)
 
     for manifest in manifests:
@@ -1788,11 +1424,11 @@ def _source_input_files(
         if isinstance(schemas, list):
             for schema in schemas:
                 if isinstance(schema, str) and schema.strip():
-                    files.add(os.path.realpath(os.path.join(
-                        os.path.dirname(manifest), schema)))
+                    files.add(resolve(os.path.abspath(os.path.join(
+                        os.path.dirname(manifest), schema))))
     for schema in extra_schema_files:
         if str(schema).strip():
-            files.add(os.path.realpath(str(schema)))
+            files.add(resolve(str(schema)))
     return files
 
 
@@ -1816,46 +1452,19 @@ def _roots_for_paths(paths: Sequence[str]) -> Tuple[str, ...]:
     return tuple(roots[key] for key in sorted(roots))
 
 
+# Cache only the pure formatting of rooted absolute names. Resolve the path
+# on every call, including the second lookup after discovery.
+_label_for_resolved_path = lru_cache(maxsize=1024)(path_label)
+
+
 def _fingerprint_label(path: str, roots: Sequence[str]) -> str:
-    real = os.path.realpath(path)
-    for index, root in enumerate(roots):
-        try:
-            if os.path.commonpath([real, root]) != root:
-                continue
-        except ValueError:
-            continue
-        relative = os.path.relpath(real, root).replace(os.sep, "/")
-        return f"root-{index}/{relative}"
-    location = hashlib.sha256(
-        os.path.normcase(real).encode("utf-8")).hexdigest()
-    return f"external-schema/{location}"
+    return _label_for_resolved_path(os.path.realpath(path), tuple(roots))
 
 
-def _append(index: Dict[str, list], key: str, value) -> None:
-    index.setdefault(key, []).append(value)
-
-
-def _freeze_declaration_index(index: Dict[str, list]) -> DeclarationIndex:
+def _freeze_index(index, order=None):
+    """Freeze sorted keys, retaining insertion order for preordered posting lists."""
     return MappingProxyType({
-        key: tuple(sorted(values, key=_declaration_sort_key))
-        for key, values in sorted(index.items())
-    })
-
-
-def _freeze_edge_index(
-    index: Dict[str, list],
-    *,
-    preserve_input_order: bool = False,
-) -> EdgeIndex:
-    return MappingProxyType({
-        key: tuple(values if preserve_input_order else sorted(values, key=_edge_sort_key))
-        for key, values in sorted(index.items())
-    })
-
-
-def _freeze_explicit_edge_index(index: Dict[str, list]) -> ExplicitEdgeIndex:
-    return MappingProxyType({
-        key: tuple(sorted(values, key=_compiled_explicit_edge_sort_key))
+        key: tuple(sorted(values, key=order) if order else values)
         for key, values in sorted(index.items())
     })
 
@@ -1902,24 +1511,25 @@ def _source_item_sort_key(item) -> tuple:
     )
 
 
-def _edge_event_sort_key(event: EdgeLifecycleEvent) -> tuple:
-    return (
-        event.event_at,
-        event.id,
-        os.path.normcase(str(event.file)),
-        str(event.file),
-        event.line,
-    )
-
-
-def _compiled_edge_event_sort_key(event: CompiledEdgeLifecycleEvent) -> tuple:
-    return (
-        event.event_at,
-        event.event_id,
-        os.path.normcase(str(event.file)),
-        str(event.file),
-        event.line,
-    )
+def _ordered_edge_events(events, valid_event_keys) -> Tuple[CompiledEdgeLifecycleEvent, ...]:
+    ordered = sorted(events, key=lambda e: (
+        e.event_at, e.event_id, os.path.normcase(str(e.file)), str(e.file), e.line))
+    # Zone-less timestamps have no absolute instant. Preserve their positions
+    # in the legacy text order, then order comparable events by absolute time.
+    # Invalid events retain their diagnostic positions and cannot reorder
+    # a valid transition against a zone-less transition.
+    positions = []
+    timed = []
+    for index, event in enumerate(ordered):
+        if (event.file, event.line, event.event_id) in valid_event_keys:
+            instant = _dt.datetime.fromisoformat(event.event_at.replace("Z", "+00:00"))
+            if instant.tzinfo is not None:
+                positions.append(index)
+                timed.append((instant, event))
+    timed.sort(key=lambda pair: (pair[0], pair[1].event_id))
+    for index, (_, event) in zip(positions, timed):
+        ordered[index] = event
+    return tuple(ordered)
 
 
 def _use_sort_key(use: UseResolution) -> tuple:
@@ -1978,13 +1588,3 @@ def _json_safe(value):
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
     return repr(value)
-
-
-def _digest_json(value) -> str:
-    encoded = json.dumps(
-        value,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()

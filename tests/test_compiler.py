@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+from itertools import permutations
 import json
 import os
 from pathlib import Path
@@ -79,6 +81,30 @@ def memory_workspace(source: str = INDEX_SOURCE, *, file: str = "<synthetic.mem>
 
 def write_memory(path: Path, source: str = INDEX_SOURCE) -> None:
     path.write_text(source.strip() + "\n", encoding="utf-8")
+
+
+def test_compiled_posting_order_matches_stable_full_key_for_every_permutation():
+    rows = [
+        Declaration("fact", name, {"claim": claim}, file, 3)
+        for name, claim, file in (
+            ("birch", "red", "a.mem"), ("birch", "blue", "a.mem"),
+            ("birch", "blue", "a.mem"), ("birch", "red", "<memory>"),
+            ("alder", "amber", "z.mem"),
+        )
+    ]
+
+    def full_key(row):
+        fields = json.dumps(row.fields, sort_keys=True, separators=(",", ":")).encode()
+        return (row.id, row.file.startswith("<"), os.path.normcase(row.file), row.line,
+                hashlib.sha256(fields).hexdigest())
+
+    for order in permutations(rows):
+        workspace = Workspace()
+        workspace.declarations.extend(order)
+        actual = compile_workspace(workspace)
+        # Distinct source occurrences can compare equal, including their fields.
+        assert list(map(id, actual.by_type["fact"])) == list(map(id, sorted(order, key=full_key)))
+        assert actual.first_occurrence("fact:birch") is next(row for row in order if row.name == "birch")
 
 
 def test_compiled_workspace_builds_required_indexes_and_resolves_references() -> None:

@@ -15,10 +15,11 @@ import os
 import re
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import partial
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
-from memdsl.model import ReviewableSource
+from memdsl.model import ReviewableSource, _declaration_fields
 from memdsl.schema import RESERVED_EDGE_CAPABILITIES, RESERVED_EDGE_KINDS
 
 
@@ -86,6 +87,10 @@ def evidence_block_digest(evidence: Mapping[str, object]) -> str:
     return _sha256_bytes(_canonical_json(dict(evidence)).encode("utf-8"))
 
 
+_PROOF_DIGESTS = ("source_digest", "quote_digest", "evidence_digest")
+_PROOF_TEXT = ("verifier", *_PROOF_DIGESTS, "reason")
+
+
 @dataclass(frozen=True)
 class EvidenceVerification:
     """Host-produced proof about evidence referenced by a proposal.
@@ -106,27 +111,21 @@ class EvidenceVerification:
     def __post_init__(self) -> None:
         if not isinstance(self.verified, bool):
             raise TypeError("verified must be a boolean")
-        for name in (
-                "verifier", "source_digest", "quote_digest",
-                "evidence_digest", "reason"):
+        for name in _PROOF_TEXT:
             if not isinstance(getattr(self, name), str):
                 raise TypeError(f"{name} must be a string")
         if self.verifier != _one_line(self.verifier):
             raise ValueError("verifier must be a single line")
         if self.reason != _one_line(self.reason):
             raise ValueError("reason must be a single line")
-        for name in ("source_digest", "quote_digest", "evidence_digest"):
+        for name in _PROOF_DIGESTS:
             value = getattr(self, name)
             if value and not _SHA256_RE.fullmatch(value):
                 raise ValueError(f"{name} must be a full lowercase SHA-256 digest")
         if self.verified:
             if not self.verifier:
                 raise ValueError("a verified attestation requires a verifier")
-            missing = [
-                name for name in (
-                    "source_digest", "quote_digest", "evidence_digest")
-                if not getattr(self, name)
-            ]
+            missing = [name for name in _PROOF_DIGESTS if not getattr(self, name)]
             if missing:
                 raise ValueError(
                     "a verified attestation requires " + ", ".join(missing))
@@ -374,8 +373,6 @@ class ReviewPolicy:
         if self.max_auto_approve_per_day < 0:
             raise PolicyError("max_auto_approve_per_day must be >= 0")
         trusted = _string_tuple(self.trusted_clients, "trusted_clients", allow_empty=True)
-        if len(set(trusted)) != len(trusted):
-            raise PolicyError("trusted_clients contains duplicate values")
         object.__setattr__(self, "trusted_clients", trusted)
         if not isinstance(self.rules, (tuple, list)):
             raise PolicyError("rules must be a list")
@@ -428,22 +425,8 @@ class ReviewPolicy:
                 raise PolicyError(
                     f"rules[{index}] is missing field(s): "
                     + ", ".join(sorted(missing_rule)))
-            rules.append(PolicyRule(
-                name=raw_rule["name"],  # type: ignore[arg-type]
-                route=raw_rule["route"],  # type: ignore[arg-type]
-                tier=raw_rule.get("tier", ""),  # type: ignore[arg-type]
-                match=raw_rule["match"],  # type: ignore[arg-type]
-            ))
-        return cls(
-            version=payload["version"],  # type: ignore[arg-type]
-            default_route=payload["default_route"],  # type: ignore[arg-type]
-            auto_merge_into=payload["auto_merge_into"],  # type: ignore[arg-type]
-            sample_to_queue_percent=payload["sample_to_queue_percent"],  # type: ignore[arg-type]
-            max_auto_approve_per_day=payload["max_auto_approve_per_day"],  # type: ignore[arg-type]
-            trusted_clients=payload["trusted_clients"],  # type: ignore[arg-type]
-            rules=tuple(rules),
-            source_hash=source_hash,
-        )
+            rules.append(PolicyRule(**raw_rule))
+        return cls(**{**payload, "rules": tuple(rules)}, source_hash=source_hash)
 
     def as_config_dict(self) -> dict:
         return {
@@ -479,11 +462,7 @@ class ReviewPolicy:
         candidate = os.path.abspath(os.path.join(root, self.auto_merge_into))
         root_real = os.path.realpath(root)
         candidate_real = os.path.realpath(candidate)
-        try:
-            contained = os.path.commonpath([root_real, candidate_real]) == root_real
-        except ValueError:
-            contained = False
-        if not contained:
+        if not _contained(candidate_real, root_real):
             raise PolicyError("auto_merge_into resolves outside the workspace root")
         if not candidate.lower().endswith(".mem"):
             raise PolicyError("auto_merge_into must resolve to a .mem file")
@@ -519,69 +498,40 @@ class ReviewPolicy:
             content_hash=content_hash,
             warnings_count=warnings_count,
             context=context,
-            policy=self,
+            policy_version=self.version, policy_hash=self.source_hash,
+            daily_limit=self.max_auto_approve_per_day,
             auto_approved_today=auto_approved_today,
             workspace_fingerprint=workspace_fingerprint,
             write_auto_granted=write_auto_granted,
         )
+        assessment = partial(
+            RoutingAssessment, policy_hash=self.source_hash,
+            content_hash=content_hash, input_snapshot=snapshot,
+        )
         floor = [_one_line(reason) for reason in blocking_reasons if _one_line(reason)]
         floor.extend(_floor_reasons(declaration, warnings_count, context, self))
+
+        def queue(rule, reasons, **details):
+            return assessment(RoutingDecision.QUEUE, rule, tuple(reasons), **details)
+
         if floor:
-            return RoutingAssessment(
-                decision=RoutingDecision.QUEUE,
-                rule=f"floor:{floor[0]}",
-                reason_codes=tuple(_unique(floor)),
-                policy_hash=self.source_hash,
-                content_hash=content_hash,
-                input_snapshot=snapshot,
-            )
+            return queue(f"floor:{floor[0]}", dict.fromkeys(floor))
 
         assert context is not None  # guaranteed by the floor
-        matched = next(
-            (rule for rule in self.rules if rule.matches(declaration, context)),
-            None,
-        )
+        matched = next((rule for rule in self.rules if rule.matches(declaration, context)), None)
         if matched is None:
-            return RoutingAssessment(
-                decision=RoutingDecision.QUEUE,
-                rule="default",
-                reason_codes=("no_matching_rule",),
-                policy_hash=self.source_hash,
-                content_hash=content_hash,
-                input_snapshot=snapshot,
-            )
-
+            return queue("default", ["no_matching_rule"])
         if auto_approved_today >= self.max_auto_approve_per_day:
-            return RoutingAssessment(
-                decision=RoutingDecision.QUEUE,
-                rule=f"limit:{matched.name}",
-                reason_codes=("daily_limit_reached",),
-                policy_hash=self.source_hash,
-                content_hash=content_hash,
-                input_snapshot=snapshot,
-                tier=matched.tier,
-            )
+            return queue(f"limit:{matched.name}", ["daily_limit_reached"], tier=matched.tier)
 
         bucket = deterministic_sample_bucket(content_hash, self.source_hash)
         if bucket < self.sample_to_queue_percent:
-            return RoutingAssessment(
-                decision=RoutingDecision.QUEUE,
-                rule=f"sample:{matched.name}",
-                reason_codes=("sampled_to_queue",),
-                policy_hash=self.source_hash,
-                content_hash=content_hash,
-                input_snapshot=snapshot,
-                tier=matched.tier,
-                sample_bucket=bucket,
-            )
-
-        return RoutingAssessment(
+            return queue(f"sample:{matched.name}", ["sampled_to_queue"],
+                         tier=matched.tier, sample_bucket=bucket)
+        return assessment(
             decision=RoutingDecision.AUTO_APPROVE,
             rule=matched.name,
             reason_codes=("safe_floor_passed", "policy_rule_matched"),
-            policy_hash=self.source_hash,
-            content_hash=content_hash,
-            input_snapshot=snapshot,
             tier=matched.tier,
             sample_bucket=bucket,
         )
@@ -638,7 +588,7 @@ def load_policy(path: str, *, registry=None) -> Optional[ReviewPolicy]:
         payload = json.loads(
             text,
             object_pairs_hook=_strict_object,
-            parse_constant=lambda value: _reject_json_constant(value),
+            parse_constant=_reject_json_constant,
         )
     except (json.JSONDecodeError, PolicyError) as exc:
         if isinstance(exc, PolicyError):
@@ -665,22 +615,19 @@ def verify_workspace_file_quote(
     if not isinstance(evidence, Mapping):
         return EvidenceVerification.unverified(
             "missing_evidence", verifier=verifier)
+    unverified = partial(EvidenceVerification.unverified, verifier=verifier, evidence=evidence)
     source = evidence.get("source")
     quote = evidence.get("quote")
     if not isinstance(source, str) or not source.strip():
-        return EvidenceVerification.unverified(
-            "invalid_source", verifier=verifier, evidence=evidence)
+        return unverified("invalid_source")
     if source != source.strip() or "\x00" in source:
-        return EvidenceVerification.unverified(
-            "invalid_source", verifier=verifier, evidence=evidence)
+        return unverified("invalid_source")
     if not isinstance(quote, str) or not quote:
-        return EvidenceVerification.unverified(
-            "invalid_quote", verifier=verifier, evidence=evidence)
+        return unverified("invalid_quote")
 
     roots = _workspace_roots(workspace_paths)
     if not roots:
-        return EvidenceVerification.unverified(
-            "missing_workspace_root", verifier=verifier, evidence=evidence)
+        return unverified("missing_workspace_root")
     source_is_absolute = (
         os.path.isabs(source)
         or PureWindowsPath(source).is_absolute()
@@ -701,14 +648,9 @@ def verify_workspace_file_quote(
         if real not in candidates:
             candidates.append(real)
     if not candidates:
-        return EvidenceVerification.unverified(
-            "source_not_found_or_outside_workspace",
-            verifier=verifier,
-            evidence=evidence,
-        )
+        return unverified("source_not_found_or_outside_workspace")
     if len(candidates) != 1:
-        return EvidenceVerification.unverified(
-            "ambiguous_source", verifier=verifier, evidence=evidence)
+        return unverified("ambiguous_source")
 
     source_path = candidates[0]
     try:
@@ -716,15 +658,9 @@ def verify_workspace_file_quote(
             raw = handle.read()
         text = raw.decode("utf-8")
     except (OSError, UnicodeDecodeError):
-        return EvidenceVerification.unverified(
-            "source_read_failed", verifier=verifier, evidence=evidence)
+        return unverified("source_read_failed")
     if quote not in text:
-        return EvidenceVerification.unverified(
-            "quote_not_found",
-            verifier=verifier,
-            evidence=evidence,
-            source_content=raw,
-        )
+        return unverified("quote_not_found", source_content=raw)
     return EvidenceVerification.verified_content(
         verifier=verifier,
         evidence=evidence,
@@ -797,7 +733,9 @@ def _input_snapshot(
     content_hash: str,
     warnings_count: int,
     context: Optional[ProposalContext],
-    policy: ReviewPolicy,
+    policy_version: str,
+    policy_hash: str,
+    daily_limit: int,
     auto_approved_today: int,
     workspace_fingerprint: str,
     write_auto_granted: Optional[bool],
@@ -809,10 +747,7 @@ def _input_snapshot(
     }
     return {
         "declaration": {
-            "id": declaration.id,
-            "kind": declaration.kind,
-            "runtime_role": declaration.runtime_role,
-            "status": declaration.status,
+            **_declaration_fields(declaration, "id", "kind", "runtime_role", "status"),
             "scope": declaration.scope or "",
             "force": declaration.force or "",
             "capabilities": sorted(declaration.capabilities),
@@ -823,10 +758,10 @@ def _input_snapshot(
         },
         "context": context.as_dict() if context is not None else None,
         "policy": {
-            "version": policy.version,
-            "policy_hash": policy.source_hash,
+            "version": policy_version,
+            "policy_hash": policy_hash,
             "auto_approved_today": auto_approved_today,
-            "max_auto_approve_per_day": policy.max_auto_approve_per_day,
+            "max_auto_approve_per_day": daily_limit,
         },
         "workspace": {
             "fingerprint": workspace_fingerprint,
@@ -895,10 +830,7 @@ def _path_uses_symlink(path: str, roots: Sequence[str]) -> bool:
     """Return true unless path is lexically under a root with no symlink part."""
     absolute = os.path.abspath(path)
     for root in roots:
-        try:
-            if os.path.commonpath([absolute, root]) != root:
-                continue
-        except ValueError:
+        if not _contained(absolute, root):
             continue
         relative = os.path.relpath(absolute, root)
         current = root
@@ -952,7 +884,7 @@ def _plain_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _canonical_json(value: object) -> str:
+def _canonical_json(value: object, *, subject: str = "value") -> str:
     try:
         return json.dumps(
             value,
@@ -962,19 +894,11 @@ def _canonical_json(value: object) -> str:
             allow_nan=False,
         )
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"value is not canonical JSON data: {exc}") from exc
+        raise ValueError(f"{subject} is not canonical JSON data: {exc}") from exc
 
 
 def _json_copy(value: object):
     return json.loads(_canonical_json(value))
-
-
-def _unique(values: Sequence[str]) -> List[str]:
-    out: List[str] = []
-    for value in values:
-        if value not in out:
-            out.append(value)
-    return out
 
 
 def _one_line(value: object) -> str:

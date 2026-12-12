@@ -1,0 +1,32 @@
+; ID and suffix ranks preserve their underlying comparisons in any finite input.
+; The suffix represents source category, normalized path, line and field digest.
+(set-logic QF_LIA)
+(declare-const id-a Int)
+(declare-const id-b Int)
+(declare-const suffix-a Int)
+(declare-const suffix-b Int)
+(declare-const input-a Int)
+(declare-const input-b Int)
+(assert (distinct input-a input-b))
+(define-fun full-sort-before () Bool
+  (or (< id-a id-b)
+      (and (= id-a id-b) (< suffix-a suffix-b))
+      (and (= id-a id-b) (= suffix-a suffix-b) (< input-a input-b))))
+(define-fun grouped-before () Bool
+  (ite (distinct id-a id-b)
+       (< id-a id-b)
+       (ite (distinct suffix-a suffix-b) (< suffix-a suffix-b) (< input-a input-b))))
+(push)
+(assert (distinct full-sort-before grouped-before))
+(check-sat)
+(pop)
+; Positive controls for both inter-group order and stable ties.
+(push)
+(assert (and (> input-a input-b) (< id-a id-b) grouped-before))
+(check-sat)
+(pop)
+(push)
+(assert (and (= id-a id-b) (= suffix-a suffix-b) (> input-a input-b)
+             (not grouped-before)))
+(check-sat)
+(pop)

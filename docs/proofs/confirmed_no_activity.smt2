@@ -1,0 +1,31 @@
+; One fixed, readable task view. Global guards and source completeness are
+; independent of the host's statement about remaining work.
+(set-logic QF_DT)
+(declare-datatypes () ((Verdict allow review block)))
+(declare-const acknowledged Bool)
+(declare-const outside Bool)
+(declare-const any-activity Bool)
+(declare-const missing-source Bool)
+(declare-const violates-global Bool)
+(define-fun admissible () Bool (and acknowledged (not any-activity) (not outside)))
+(define-fun result ((resolved Bool)) Verdict
+  (ite violates-global block (ite (and resolved (not missing-source)) allow review)))
+(push)
+(assert (and admissible violates-global (distinct (result true) block)))
+(check-sat)
+(pop)
+(push)
+(assert (and admissible missing-source (not violates-global) (distinct (result true) review)))
+(check-sat)
+(pop)
+(push)
+(assert (and admissible (or any-activity outside)))
+(check-sat)
+(pop)
+; A sole empty inside outcome may mean abstention or an explicit withdrawal.
+; The same guard-clean, complete input needs two distinct dispositions.
+(push)
+(assert (and (not any-activity) (not outside) (not missing-source) (not violates-global)))
+(assert (distinct (result true) (result false)))
+(check-sat)
+(pop)

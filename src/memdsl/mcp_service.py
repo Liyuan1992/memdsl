@@ -23,11 +23,14 @@ auto-approved into the PROVISIONAL layer.
 from __future__ import annotations
 
 import datetime as _dt
-import json
+from collections import Counter
+from copy import deepcopy
 import os
+from dataclasses import replace
 from typing import Callable, List, Mapping, Optional, Sequence, Union
 
 from memdsl import __version__
+from memdsl._wire import clip_text as _truncate, json_size
 from memdsl.authority import current_declarations
 from memdsl.compiler import (
     CompiledWorkspace,
@@ -37,25 +40,30 @@ from memdsl.compiler import (
 from memdsl.compliance import check_compliance
 from memdsl.edge import build_explicit_edge_catalog, explain_explicit_edge
 from memdsl.graph import (
+    MCP_TRACE_SCHEMA,
+    MCP_TRACE_SCHEMA_V2,
     TRACE_DEFAULT_MAX_BYTES,
     TRACE_DEFAULT_MAX_DEPTH,
     TRACE_DEFAULT_MAX_EDGES,
     TRACE_DEFAULT_MAX_NODES,
     TraceAnchorError,
     TraceCursorError,
-    _build_mcp_memory_trace,
+    _build_trace,
 )
 from memdsl.linter import lint
+from memdsl.model import _declaration_fields
 from memdsl.model import Workspace, Declaration
 from memdsl.navigation import (
+    MCP_CATALOG_SCHEMA,
+    MCP_CATALOG_SCHEMA_V2,
     CATALOG_DEFAULT_LIMIT,
     CATALOG_DEFAULT_MAX_BYTES,
     CatalogCursorError,
-    _build_mcp_memory_catalog,
+    _build_memory_catalog,
 )
 from memdsl.parser import ParseError
 from memdsl.query import (
-    build_evidence_pack,
+    _build_evidence_pack,
     build_memory_map,
     explain as explain_text,
     render_memory_map_text,
@@ -69,8 +77,10 @@ from memdsl.policy import (
     load_policy,
     verify_workspace_file_quote,
 )
-from memdsl.review import AuditLogError, ReviewStore, staging_dir_for
-from memdsl.review_reporting import proposal_review_metadata
+from memdsl.review import (
+    AuditLogError, ReviewStore, _automatic_route_reservation_ids, _callable_name, _verification_result, staging_dir_for,
+)
+from memdsl.review_reporting import proposal_review_metadata, proposal_summary
 from memdsl.schema import SchemaError
 from memdsl.serving import (
     DEFAULT_READ_MAX_BYTES,
@@ -84,10 +94,14 @@ from memdsl.serving import (
     build_resolved_list,
     build_resolved_query,
 )
-from memdsl.view import ViewContext, diagnostic_summary, resolve_view
+from memdsl.view import (
+    _default_context, _diagnostic_key, _enforcement_summary,
+    diagnostic_summary, resolve_view,
+)
 
 SUMMARY_SCOPE = "read:summary"
 SEARCH_SCOPE = "read:search"
+HOST_INTENT_SCOPE = "host:intent"
 WRITE_CANDIDATE_SCOPE = "write:candidate"
 WRITE_AUTO_SCOPE = "write:auto"
 DEFAULT_SCOPES = frozenset({SUMMARY_SCOPE, SEARCH_SCOPE, WRITE_CANDIDATE_SCOPE})
@@ -121,6 +135,7 @@ TOOL_NAMES = (
     "memory_propose",
     "memory_review_list",
 )
+INTENT_TOOL_NAMES = ("memory_bind_intent", "memory_check_record")
 
 PROPOSE_BOUNDARY = (
     "A proposal is not memory. It sits in the review queue and is never "
@@ -169,6 +184,11 @@ def parse_scopes(value: Union[str, Sequence[str], None] = None) -> set:
 class MemdslMCPService:
     """Expose a `.mem` workspace as stable MCP-shaped payloads."""
 
+    # Only a transport-owned instance can assume that Python callers have no
+    # references to the mutable declarations behind its read projections.
+    _transport_owned = False
+    _parallel_source_reads = False
+
     def __init__(
         self,
         workspace_paths: Sequence[str],
@@ -181,6 +201,7 @@ class MemdslMCPService:
         principal: str = "",
         principal_trusted: bool = False,
         principal_roles: Optional[Sequence[str]] = None,
+        intent_catalog: Optional[dict] = None,
     ) -> None:
         paths = [os.path.abspath(str(p)) for p in workspace_paths if str(p).strip()]
         if not paths:
@@ -190,6 +211,7 @@ class MemdslMCPService:
             raise FileNotFoundError(f"workspace path(s) not found: {', '.join(missing)}")
         self.workspace_paths = paths
         self.scopes = parse_scopes(scopes)
+        self._intent_catalog = deepcopy(intent_catalog)
         self.client_name = client_name or os.getenv("MEMDSL_MCP_CLIENT", "mcp-client")
         if evidence_verifier is not None and not callable(evidence_verifier):
             raise TypeError("evidence_verifier must be callable or None")
@@ -204,9 +226,9 @@ class MemdslMCPService:
             if str(item).strip())
         self._staging = staging
         self._review: Optional[ReviewStore] = None
-        self._ws: Optional[Workspace] = None
-        self._compiled: Optional[CompiledWorkspace] = None
-        self._ws_signature: Optional[str] = None
+        self._file_cache = None
+        self._provided_compile: Optional[CompiledWorkspace] = None
+        self._view_cache = None
 
     @property
     def review_store(self) -> ReviewStore:
@@ -239,35 +261,52 @@ class MemdslMCPService:
 
     def workspace(self) -> Workspace:
         """Load source and compiled indexes, reloading on any source change."""
+        return self._file_compile().workspace
+
+    _file_workspace_provider = workspace
+
+    def _file_compile(self) -> CompiledWorkspace:
+        cached = self._file_cache
+        paths = tuple(self.workspace_paths)
+        if cached and cached[2] != paths:
+            cached = None
         signature = source_state_signature(
-            self.workspace_paths,
-            extra_schema_files=(
-                self._ws.registry.schema_files if self._ws is not None else ()),
+            paths,
+            extra_schema_files=cached[1].registry.schema_files if cached else (),
+            parallel_reads=self._parallel_source_reads,
         )
-        if self._ws is None or signature != self._ws_signature:
-            workspace = Workspace.load(self.workspace_paths)
+        if cached and cached[0] == signature:
+            return cached[1]
+        for _ in range(3):
+            workspace = Workspace.load(paths)
             compiled = compile_workspace(
-                workspace, paths=self.workspace_paths)
-            # Recompute after schema discovery so an external schema removal
-            # or manifest retarget is part of the next invalidation check.
-            signature = source_state_signature(
-                self.workspace_paths,
+                workspace, paths=paths)
+            after = source_state_signature(
+                paths,
                 extra_schema_files=workspace.registry.schema_files,
+                parallel_reads=self._parallel_source_reads,
             )
-            self._ws = workspace
-            self._compiled = compiled
-            self._ws_signature = signature
-        return self._ws
+            if after == signature:
+                self._file_cache = (signature, compiled, paths)
+                return compiled
+            signature = after
+        raise ParseError("source kept changing while loading; retry the request")
 
     def compiled_workspace(self) -> CompiledWorkspace:
         """Return the cached internal compile for the live source workspace."""
-        workspace = self.workspace()
-        if self._compiled is None or self._compiled.workspace is not workspace:
-            # Tests and embedded hosts may replace ``workspace()`` with a pure
-            # in-memory provider.  Compile that object without inventing paths.
-            paths = self.workspace_paths if workspace is self._ws else ()
-            self._compiled = compile_workspace(workspace, paths=paths)
-        return self._compiled
+        provider = self.workspace
+        if getattr(provider, "__func__", None) is MemdslMCPService._file_workspace_provider:
+            return self._file_compile()
+        # Embedded hosts may replace workspace() with an in-memory provider.
+        workspace = provider()
+        snapshot = self._file_cache
+        if snapshot and workspace is snapshot[1].workspace:
+            return snapshot[1]
+        compiled = self._provided_compile
+        if compiled is None or compiled.workspace is not workspace:
+            compiled = compile_workspace(workspace)
+            self._provided_compile = compiled
+        return compiled
 
     def require_scope(self, scope: str) -> None:
         if scope not in self.scopes and "all" not in self.scopes:
@@ -276,24 +315,113 @@ class MemdslMCPService:
                 f"Configured scopes: {', '.join(sorted(self.scopes)) or '(none)'}"
             )
 
+    @property
+    def intent_tools_enabled(self) -> bool:
+        return self._intent_catalog is not None and (
+            "all" in self.scopes or {SEARCH_SCOPE, HOST_INTENT_SCOPE} <= self.scopes)
+
+    @property
+    def tool_names(self):
+        return TOOL_NAMES + (INTENT_TOOL_NAMES if self.intent_tools_enabled else ())
+
+    def _intent_view(self):
+        self.require_scope(SEARCH_SCOPE)
+        self.require_scope(HOST_INTENT_SCOPE)
+        if self._intent_catalog is None:
+            raise ValueError("no deployment intent catalog is configured")
+        return self.resolved_view(self.compiled_workspace())
+
+    def bind_intent(self, task, *, worlds=None, request_id="", no_activity=False, out_of_scope=False,
+                    include_descriptions=False):
+        """List visible activities, or bind the authorized host's feasible worlds before checking drafts."""
+        from memdsl.applicability import (
+            CONFIRMED_NO_ACTIVITY_VERSION, WORLD_RECORD_VERSION, TaskIntent, intent_request_id,
+            record_worlds, visible_activity_ids,
+        )
+        schema = "memdsl.mcp.bind_intent.v1"
+        try:
+            view = self._intent_view()
+            if not isinstance(task, str) or not task.strip():
+                raise ValueError("task must be nonempty text")
+            if type(no_activity) is not bool or type(out_of_scope) is not bool:
+                raise ValueError("intent dispositions must be boolean")
+            if type(include_descriptions) is not bool or (include_descriptions and worlds is not None):
+                raise ValueError("include_descriptions is a boolean for listing options")
+            catalog = self._intent_catalog
+            visible = visible_activity_ids(view, catalog)
+            bound = intent_request_id(view, task, catalog=catalog, observations=TaskIntent())
+            if worlds is None:
+                if request_id or no_activity or out_of_scope:
+                    raise ValueError("supply worlds to bind an interpretation")
+                options = _success(schema, "options", request_id=bound, activity_ids=visible)
+                if include_descriptions:
+                    entries = {entry["id"]: entry for entry in catalog["intents"]}
+                    options["activities"] = [
+                        {field: entries[key][field] for field in ("id", "domain", "action", "object")}
+                        for key in visible
+                    ]
+                return options
+            if request_id != bound:
+                raise ValueError("intent options belong to a different request or view")
+            allowed = set(visible)
+            if (not isinstance(worlds, list) or not all(isinstance(w, list) and
+                    all(isinstance(key, str) and key in allowed for key in w) for w in worlds)):
+                raise ValueError("each world must list visible catalog activities")
+            record = record_worlds(view, task, catalog=catalog, worlds=worlds,
+                                   out_of_scope=out_of_scope, provenance=self.client_name,
+                                   schema_version=CONFIRMED_NO_ACTIVITY_VERSION if no_activity else WORLD_RECORD_VERSION)
+            return _success(schema, "bound", record=record)
+        except (ParseError, SchemaError):
+            return _failure(schema, "compiler_error", error="workspace compilation failed")
+        except ValueError as exc:
+            return _invalid_request(schema, "invalid_intent_request", str(exc))
+
+    def check_record(self, task, candidate, *, record):
+        """Replay this host's task-bound activity record and execute the deterministic guards."""
+        from memdsl.applicability import (
+            CONFIRMED_NO_ACTIVITY_VERSION, WORLD_RECORD_VERSION, check_record, visible_activity_ids,
+        )
+        schema = "memdsl.mcp.check_record.v1"
+        try:
+            view = self._intent_view()
+            if (not isinstance(record, dict) or record.get("provenance") != self.client_name
+                    or record.get("schema_version") not in (WORLD_RECORD_VERSION, CONFIRMED_NO_ACTIVITY_VERSION)):
+                raise ValueError("expected a bound activity record from this host")
+            # An input digest binds content, not authority. Filter even a correctly
+            # re-created record against the same visible options as the bind call.
+            allowed = set(visible_activity_ids(view, self._intent_catalog))
+            worlds = record.get("worlds")
+            if not isinstance(worlds, list) or not all(
+                isinstance(w, dict) and isinstance(w.get("activities"), list) and
+                all(isinstance(key, str) and key in allowed for key in w["activities"]) for w in worlds
+            ):
+                raise ValueError("each world must list visible catalog activities")
+            result = check_record(view, task, candidate, catalog=self._intent_catalog, record=record)
+            return _success(schema, result["verdict"], applicability=result)
+        except (ParseError, SchemaError):
+            return _failure(schema, "compiler_error", error="workspace compilation failed")
+        except ValueError as exc:
+            return _invalid_request(schema, "invalid_intent_record", str(exc))
+
     def resolved_view(self, compiled: Optional[CompiledWorkspace] = None):
         """Resolve the configured View without accepting tool-argument identity."""
         compiled = compiled or self.compiled_workspace()
-        if compiled.enforcement_mode not in {"quarantine", "strict"}:
-            return resolve_view(compiled)
-        return resolve_view(compiled, ViewContext(
-            source_fingerprint=compiled.source_fingerprint,
-            as_of=_dt.date.today(),
-            principal=self.principal or None,
-            principal_trusted=self.principal_trusted,
-            principal_roles=self.principal_roles,
-            compatibility_mode=(
-                "workspace.v2"
-                if compiled.workspace_schema_version == "memdsl.workspace.v2"
-                else compiled.workspace_schema_version
-            ),
-            enforcement_mode=compiled.enforcement_mode,
-        ))
+        context = _default_context(compiled)
+        if context.enforcement_mode != "report":
+            context = replace(
+                context, principal=self.principal or None,
+                principal_trusted=self.principal_trusted,
+                principal_roles=frozenset(self.principal_roles),
+            )
+        cached = self._view_cache
+        if cached is not None and cached.compiled is compiled and cached.context == context:
+            return cached
+        view = resolve_view(compiled, context)
+        snapshot = self._file_cache
+        if self._transport_owned and snapshot and compiled is snapshot[1]:
+            view = replace(view, _owned_snapshot=True)
+            self._view_cache = view
+        return view
 
     def _write_auto_granted(self) -> bool:
         return WRITE_AUTO_SCOPE in self.scopes or "all" in self.scopes
@@ -320,28 +448,15 @@ class MemdslMCPService:
         evidence = (
             validation.declaration.evidence
             if validation.declaration is not None else None)
-        if context_error:
+        if context_error or self.evidence_verifier is None:
             proof = EvidenceVerification.unverified(
-                context_error, evidence=evidence)
-            return context.with_evidence(proof)
-        if self.evidence_verifier is None:
-            proof = EvidenceVerification.unverified(
-                "evidence_verifier_unavailable", evidence=evidence)
-            return context.with_evidence(proof)
-        try:
-            proof = self.evidence_verifier(evidence, self.workspace_paths)
-        except Exception:
-            proof = EvidenceVerification.unverified(
-                "evidence_verifier_exception",
-                verifier=_callable_name(self.evidence_verifier),
-                evidence=evidence,
-            )
-        if not isinstance(proof, EvidenceVerification):
-            proof = EvidenceVerification.unverified(
-                "evidence_verifier_invalid_result",
-                verifier=_callable_name(self.evidence_verifier),
-                evidence=evidence,
-            )
+                context_error or "evidence_verifier_unavailable", evidence=evidence)
+        else:
+            # The host may replace its verifier during a call. Read its current
+            # name only when constructing a failure attestation.
+            proof = _verification_result(
+                evidence, lambda: self.evidence_verifier(evidence, self.workspace_paths),
+                lambda: _callable_name(self.evidence_verifier))
         return context.with_evidence(proof)
 
     def _automation_effective(self, policy, ws: Workspace, auto_today: int) -> bool:
@@ -387,32 +502,31 @@ class MemdslMCPService:
         exc: Union[ParseError, SchemaError],
     ) -> dict:
         status = "schema_error" if isinstance(exc, SchemaError) else "parse_error"
-        return {
-            "ok": False,
-            "schema_version": schema_version,
-            "status": status,
-            "error": str(exc),
-            "next_actions": [
+        return _failure(
+            schema_version, status,
+            error=str(exc),
+            next_actions=[
                 "Run `memdsl lint` on the workspace and fix the reported source, "
                 "manifest, or schema file.",
             ],
-        }
+        )
 
     # ---- read surfaces ----
+
+    def _compile_for_read(self, schema):
+        try:
+            return self.compiled_workspace(), None
+        except (ParseError, SchemaError) as exc:
+            return None, self._workspace_error(schema, exc)
 
     def status(self) -> dict:
         self.require_scope(SUMMARY_SCOPE)
         schema = "memdsl.mcp.status.v1"
-        try:
-            compiled = self.compiled_workspace()
-        except (ParseError, SchemaError) as exc:
-            return self._workspace_error(schema, exc)
+        compiled, error = self._compile_for_read(schema)
+        if error is not None:
+            return error
         ws = compiled.workspace
         view = self.resolved_view(compiled)
-        current = current_declarations(compiled)
-        kinds: dict = {}
-        for d in ws.declarations:
-            kinds[d.kind] = kinds.get(d.kind, 0) + 1
         policy_present = os.path.isfile(
             os.path.join(self.review_store.staging_dir, "policy.json"))
         try:
@@ -421,69 +535,75 @@ class MemdslMCPService:
                 self.review_store.validate_policy_target(
                     policy, self.workspace_paths)
         except PolicyError as exc:
-            return {
-                "ok": False,
-                "schema_version": schema,
-                "status": "policy_invalid",
-                "error": "policy_invalid",
-                "details": [str(exc)],
-                "policy_present": policy_present,
-                "policy_valid": False,
-                "write_auto_granted": self._write_auto_granted(),
-                "boundary": (
+            return _diagnostic_failure(
+                schema, "policy_invalid", str(exc),
+                policy_present=policy_present,
+                policy_valid=False,
+                write_auto_granted=self._write_auto_granted(),
+                boundary=(
                     "A configured review policy is invalid. Writes fail closed "
                     "until the operator fixes or removes policy.json."
                 ),
-            }
+            )
         try:
             audit = self.review_store.audit_entries(strict=True)
         except AuditLogError as exc:
-            return {
-                "ok": False,
-                "schema_version": schema,
-                "status": "audit_invalid",
-                "error": "audit_invalid",
-                "details": [str(exc)],
-                "policy_present": policy_present,
-                "policy_valid": policy is not None,
-                "policy_hash": policy.source_hash if policy is not None else "",
-                "write_auto_granted": self._write_auto_granted(),
-                "boundary": (
+            return _diagnostic_failure(
+                schema, "audit_invalid", str(exc),
+                policy_present=policy_present,
+                policy_valid=policy is not None,
+                policy_hash=policy.source_hash if policy is not None else "",
+                write_auto_granted=self._write_auto_granted(),
+                boundary=(
                     "The append-only audit log cannot be replayed reliably. "
                     "Automatic approval is disabled until it is repaired."
                 ),
-            }
+            )
         auto_ids, reviewed_ids = _automatic_review_ids(audit)
         today = _dt.datetime.now(_dt.timezone.utc).date().isoformat()
         auto_today = len(_automatic_route_reservation_ids(audit, today))
         write_auto = self._write_auto_granted()
         automation_effective = self._automation_effective(policy, ws, auto_today)
+        if view.enforcement_active:
+            hidden = {id(item) for item in view.unauthorized}
+            readable_excluded = (item for item in view.excluded if id(item) not in hidden)
+            visible = (*view.authoritative, *view.provisional, *view.quarantined, *readable_excluded)
+            files = {item.file for item in visible}
+            active, provisional = len(view.authoritative), len(view.provisional)
+            schema_files = [os.path.basename(path) for path in ws.registry.schema_files]
+            view_info = view.envelope(include_diagnostics=False)
+            summary = view.envelope(
+                include_diagnostics=False, include_quarantined=False)["diagnostic_summary"]
+        else:
+            current = current_declarations(compiled)
+            visible, files = ws.declarations, ws.files
+            active = sum(item.status == "active" for item in current)
+            provisional = len(current) - active
+            schema_files = list(ws.registry.schema_files)
+            view_info, summary = view.metadata(), view.diagnostic_summary()
+        kinds = dict(sorted(Counter(item.kind for item in visible).items()))
         payload = {
-            "ok": True,
-            "schema_version": schema,
+            "ok": not view.blocked if view.enforcement_active else True,
+            "schema_version": "memdsl.mcp.status.v2" if view.enforcement_active else schema,
             "server": "memdsl",
             "version": __version__,
-            "workspace_paths": list(self.workspace_paths),
-            "files": len(ws.files),
-            "declarations": len(ws.declarations),
-            "active_declarations": sum(
-                1 for declaration in current
-                if declaration.status == "active"),
-            "provisional_declarations": sum(
-                1 for declaration in current
-                if declaration.status != "active"),
-            "kinds": dict(sorted(kinds.items())),
-            "types": dict(sorted(kinds.items())),
+            **({} if view.enforcement_active else {"workspace_paths": list(self.workspace_paths)}),
+            "files": len(files),
+            "declarations": len(visible),
+            "active_declarations": active,
+            "provisional_declarations": provisional,
+            "kinds": kinds,
+            "types": kinds.copy(),
             "registered_types": ws.registry.names(),
-            "schema_files": list(ws.registry.schema_files),
+            "schema_files": schema_files,
             "workspace_schema_version": compiled.workspace_schema_version,
             "linking_visibility": compiled.linking_visibility,
             "workspace_enforcement_mode": compiled.enforcement_mode,
-            "view": view.metadata(),
-            "diagnostic_summary": view.diagnostic_summary(),
+            "view": view_info,
+            "diagnostic_summary": summary,
             "scopes": sorted(self.scopes),
             "resources": list(RESOURCE_URIS),
-            "tools": list(TOOL_NAMES),
+            "tools": list(self.tool_names),
             "pending_proposals": len(self.review_store.list(status="pending")),
             "policy_present": policy_present,
             "policy_valid": True,
@@ -503,68 +623,23 @@ class MemdslMCPService:
             ),
         }
         if view.enforcement_active:
-            visible = (
-                tuple(view.authoritative)
-                + tuple(view.provisional)
-                + tuple(view.quarantined)
-                + tuple(
-                    item for item in view.excluded
-                    if id(item) not in {id(hidden) for hidden in view.unauthorized})
-            )
-            visible_kinds = {}
-            for declaration in visible:
-                visible_kinds[declaration.kind] = (
-                    visible_kinds.get(declaration.kind, 0) + 1)
-            readable_files = {
-                declaration.file for declaration in visible}
-            payload.update({
-                "ok": not view.blocked,
-                "schema_version": "memdsl.mcp.status.v2",
-                "status": view.status,
-                "files": len(readable_files),
-                "declarations": len(visible),
-                "active_declarations": len(view.authoritative),
-                "provisional_declarations": len(view.provisional),
-                "quarantined_declarations": len(view.quarantined),
-                "kinds": dict(sorted(visible_kinds.items())),
-                "types": dict(sorted(visible_kinds.items())),
-                "schema_files": [
-                    os.path.basename(path) for path in ws.registry.schema_files],
-                "workspace_enforcement_mode": compiled.enforcement_mode,
-                "view": view.envelope(include_diagnostics=False),
-                "diagnostic_summary": view.envelope(
-                    include_diagnostics=False,
-                    include_quarantined=False,
-                )["diagnostic_summary"],
-            })
-            payload.pop("workspace_paths", None)
+            payload["status"] = view.status
+            payload["quarantined_declarations"] = len(view.quarantined)
         if ws.explicit_edges_enabled:
             readable_edge_catalog = build_explicit_edge_catalog(
                 view, include_inactive=True)
-            visible_diagnostic_keys = {
-                (
-                    item.code, item.severity, item.message,
-                    item.file, item.line, item.decl_id,
-                )
+            visible_by_key = {
+                _diagnostic_key(item): item
                 for item in view.visible_diagnostics()
             }
             status_diagnostics = [
-                item for item in compiled.diagnostics
-                if (
-                    item.code, item.severity, item.message,
-                    item.file, item.line, item.decl_id,
-                ) in visible_diagnostic_keys
+                visible_by_key[key] for key in map(_diagnostic_key, compiled.diagnostics)
+                if key in visible_by_key
             ]
             if view.enforcement_active:
-                payload["view"]["diagnostic_summary"] = {
-                    **diagnostic_summary(status_diagnostics),
-                    "blocking": sum(
-                        1 for item in status_diagnostics
-                        if item in view.blocking_diagnostics),
-                    "enforced": sum(
-                        1 for item in status_diagnostics
-                        if item.enforcement_scope != "report"),
-                }
+                blocking = set(view.blocking_diagnostics)
+                payload["view"]["diagnostic_summary"] = _enforcement_summary(
+                    status_diagnostics, [d for d in status_diagnostics if d in blocking])
             payload.update({
                 "schema_version": (
                     "memdsl.mcp.status.explicit-edge.experimental.v1"),
@@ -587,47 +662,42 @@ class MemdslMCPService:
         """Compact per-module index of all active memory, for session start."""
         self.require_scope(SUMMARY_SCOPE)
         schema = "memdsl.mcp.map.v1"
-        try:
-            compiled = self.compiled_workspace()
-        except (ParseError, SchemaError) as exc:
-            return self._workspace_error(schema, exc)
+        compiled, error = self._compile_for_read(schema)
+        if error is not None:
+            return error
         view = self.resolved_view(compiled)
         if view.enforcement_active:
-            return {
-                "ok": False,
-                "schema_version": "memdsl.mcp.map.v2",
-                "status": "unsupported_view",
-                "view": view.envelope(include_diagnostics=False),
-                "boundary": (
+            return _failure(
+                "memdsl.mcp.map.v2", "unsupported_view",
+                view=view.envelope(include_diagnostics=False),
+                boundary=(
                     "Map v1 is a legacy/report projection and cannot represent "
                     "quarantine authority safely."
                 ),
-                "next_actions": [
+                next_actions=[
                     "Use memory_catalog, memory_query, memory_list, and "
                     "memory_explain, which return Phase 5 v2 envelopes."
                 ],
-            }
+            )
         map_data = build_memory_map(compiled)
-        return {
-            "ok": True,
-            "schema_version": schema,
-            "status": "ok",
-            "declarations": map_data["declarations"],
-            "modules": map_data["modules"],
-            "vocabulary": map_data["vocabulary"],
-            "rendered_text": render_memory_map_text(map_data),
-            "boundary": (
+        return _success(
+            schema,
+            declarations=map_data["declarations"],
+            modules=map_data["modules"],
+            vocabulary=map_data["vocabulary"],
+            rendered_text=render_memory_map_text(map_data),
+            boundary=(
                 "The map is a navigation index, not the memory itself: "
                 "claims are truncated and carry no evidence. Call "
                 "memory_explain (or read the .mem source) before citing or "
                 "acting on any item."
             ),
-            "next_actions": [
+            next_actions=[
                 "Keep this map in context and query with the map's own "
                 "nouns (subjects, scopes, module names).",
                 "Call memory_explain on an id for full evidence and relations.",
             ],
-        }
+        )
 
     def catalog(
         self,
@@ -644,48 +714,12 @@ class MemdslMCPService:
     ) -> dict:
         """Return one bounded Catalog page without changing Map v1."""
         self.require_scope(SUMMARY_SCOPE)
-        schema = "memdsl.mcp.catalog.v1"
-        try:
-            compiled = self.compiled_workspace()
-            source = self.resolved_view(compiled)
-            if source.enforcement_active:
-                schema = "memdsl.mcp.catalog.v2"
-            return _build_mcp_memory_catalog(
-                source,
-                module=module,
-                types=types,
-                subject=subject,
-                statuses=statuses,
-                limit=limit,
-                max_bytes=max_bytes,
-                cursor=cursor,
-                order=order,
-                representation=representation,
-            )
-        except (ParseError, SchemaError) as exc:
-            return self._workspace_error(schema, exc)
-        except CatalogCursorError as exc:
-            return {
-                "ok": False,
-                "schema_version": schema,
-                "status": exc.code,
-                "error": exc.code,
-                "details": [str(exc)],
-                "next_actions": [
-                    "Restart Catalog pagination from the first page."
-                    if exc.code == "cursor_stale" else
-                    "Reuse the cursor only with the original filters, order, and representation."
-                ],
-            }
-        except ValueError as exc:
-            return {
-                "ok": False,
-                "schema_version": schema,
-                "status": "invalid",
-                "error": "invalid_catalog_request",
-                "details": [str(exc)],
-                "next_actions": ["Correct the Catalog filters or budget and retry."],
-            }
+        return self._navigation_page(
+            "catalog", (MCP_CATALOG_SCHEMA, MCP_CATALOG_SCHEMA_V2), _build_memory_catalog,
+            module=module, types=types, subject=subject,
+            statuses=statuses, limit=limit, max_bytes=max_bytes, cursor=cursor,
+            order=order, representation=representation,
+        )
 
     def query(
         self,
@@ -701,42 +735,23 @@ class MemdslMCPService:
         schema = "memdsl.mcp.query.v1"
         query_text = str(query or "").strip()
         if not query_text:
-            return {
-                "ok": False,
-                "schema_version": schema,
-                "status": "invalid",
-                "error": "query_required",
-                "next_actions": ["Provide a non-empty query."],
-            }
-        try:
-            compiled = self.compiled_workspace()
-        except (ParseError, SchemaError) as exc:
-            return self._workspace_error(schema, exc)
+            return _failure(
+                schema, "invalid",
+                error="query_required",
+                next_actions=["Provide a non-empty query."],
+            )
+        compiled, error = self._compile_for_read(schema)
+        if error is not None:
+            return error
         limit = _clamp_int(limit, 1, 50, 8)
         view = self.resolved_view(compiled)
         if view.enforcement_active:
-            try:
-                return build_resolved_query(
-                    view,
-                    query_text,
-                    kinds=kinds,
-                    types=types,
-                    subject=subject,
-                    limit=limit,
-                    max_bytes=max_bytes,
-                    schema_version=MCP_QUERY_SCHEMA,
-                )
-            except ValueError as exc:
-                return {
-                    "ok": False,
-                    "schema_version": MCP_QUERY_SCHEMA,
-                    "status": "invalid",
-                    "error": "invalid_query_request",
-                    "details": [str(exc)],
-                    "next_actions": ["Correct the query budget and retry."],
-                }
-        pack = build_evidence_pack(
-            compiled, query_text,
+            return _resolved_read(
+                "query", MCP_QUERY_SCHEMA, build_resolved_query, view, query_text,
+                kinds=kinds, types=types, subject=subject, limit=limit, max_bytes=max_bytes,
+            )
+        pack = _build_evidence_pack(
+            view, query_text,
             kinds=list(kinds) if kinds else None,
             types=list(types) if types else None,
             subject=subject or None,
@@ -770,15 +785,13 @@ class MemdslMCPService:
                 "evidence and submit it through memory_propose; pending "
                 "mappings never route."
             )
-        payload = {
-            "ok": True,
-            "schema_version": schema,
-            "status": "ok" if matched else "no_match",
-            "evidence_pack": pack_dict,
-            "rendered_text": pack.render_text(),
-            "boundary": QUERY_BOUNDARY,
-            "next_actions": next_actions,
-        }
+        payload = _success(
+            schema, "ok" if matched else "no_match",
+            evidence_pack=pack_dict,
+            rendered_text=pack.render_text(),
+            boundary=QUERY_BOUNDARY,
+            next_actions=next_actions,
+        )
         if not matched:
             # A miss is a retry signal, not proof of absence: say what the
             # filters hid and which vocabulary this workspace answers to.
@@ -814,61 +827,35 @@ class MemdslMCPService:
     ) -> dict:
         """Return one bounded deterministic BFS Trace page."""
         self.require_scope(SEARCH_SCOPE)
-        schema = "memdsl.mcp.trace.v1"
+        return self._navigation_page(
+            "trace", (MCP_TRACE_SCHEMA, MCP_TRACE_SCHEMA_V2), _build_trace,
+            anchors, direction=direction, relations=relations,
+            max_depth=max_depth, max_nodes=max_nodes, max_edges=max_edges, max_bytes=max_bytes,
+            cursor=cursor, include_provisional=include_provisional,
+            include_quarantined_metadata=include_quarantined_metadata,
+        )
+
+    def _navigation_page(self, surface, schemas, build, *args, **options):
+        schema = schemas[0]
         try:
-            compiled = self.compiled_workspace()
-            source = self.resolved_view(compiled)
-            if source.enforcement_active:
-                schema = "memdsl.mcp.trace.v2"
-            return _build_mcp_memory_trace(
-                source,
-                anchors,
-                direction=direction,
-                relations=relations,
-                max_depth=max_depth,
-                max_nodes=max_nodes,
-                max_edges=max_edges,
-                max_bytes=max_bytes,
-                cursor=cursor,
-                include_provisional=include_provisional,
-                include_quarantined_metadata=include_quarantined_metadata,
-            )
+            view = self.resolved_view(self.compiled_workspace())
+            if view.enforcement_active:
+                schema = schemas[1]
+            return build(view, *args, schemas=schemas, **options)
         except (ParseError, SchemaError) as exc:
             return self._workspace_error(schema, exc)
-        except TraceCursorError as exc:
-            return {
-                "ok": False,
-                "schema_version": schema,
-                "status": exc.code,
-                "error": exc.code,
-                "details": [str(exc)],
-                "next_actions": [
-                    "Restart Trace pagination from the first page."
-                    if exc.code == "cursor_stale" else
-                    "Reuse the cursor only with the original Trace request."
-                ],
-            }
-        except TraceAnchorError as exc:
-            return {
-                "ok": False,
-                "schema_version": schema,
-                "status": exc.code,
-                "error": exc.code,
-                "details": [str(exc)],
-                "next_actions": [
-                    "Use memory_list or memory_query to choose a readable, "
-                    "serviceable full declaration id."
-                ],
-            }
         except ValueError as exc:
-            return {
-                "ok": False,
-                "schema_version": schema,
-                "status": "invalid",
-                "error": "invalid_trace_request",
-                "details": [str(exc)],
-                "next_actions": ["Correct the Trace request and retry."],
-            }
+            catalog = surface == "catalog"
+            if isinstance(exc, CatalogCursorError if catalog else TraceCursorError):
+                return _cursor_failure(schema, surface, exc)
+            if not catalog and isinstance(exc, TraceAnchorError):
+                return _diagnostic_failure(
+                    schema, exc.code, str(exc),
+                    next_actions=["Use memory_list or memory_query to choose a readable, serviceable full declaration id."],
+                )
+            advice = ("Correct the Catalog filters or budget and retry." if catalog
+                      else "Correct the Trace request and retry.")
+            return _invalid_request(schema, f"invalid_{surface}_request", str(exc), next_actions=[advice])
 
     def explain(
         self,
@@ -880,17 +867,14 @@ class MemdslMCPService:
         schema = "memdsl.mcp.explain.v1"
         ref = str(decl_id or "").strip()
         if not ref:
-            return {
-                "ok": False,
-                "schema_version": schema,
-                "status": "invalid",
-                "error": "id_required",
-                "next_actions": ["Pass a declaration id (type:name or name)."],
-            }
-        try:
-            compiled = self.compiled_workspace()
-        except (ParseError, SchemaError) as exc:
-            return self._workspace_error(schema, exc)
+            return _failure(
+                schema, "invalid",
+                error="id_required",
+                next_actions=["Pass a declaration id (type:name or name)."],
+            )
+        compiled, error = self._compile_for_read(schema)
+        if error is not None:
+            return error
         view = self.resolved_view(compiled)
         if (
             compiled.workspace.explicit_edges_enabled
@@ -899,102 +883,64 @@ class MemdslMCPService:
             payload = explain_explicit_edge(view, ref)
             payload["schema_version"] = (
                 "memdsl.mcp.explain.explicit-edge.experimental.v1")
-            if len(json.dumps(
-                    payload, ensure_ascii=False, sort_keys=True,
-                    separators=(",", ":")).encode("utf-8")) > max_bytes:
-                return {
-                    "ok": False,
-                    "schema_version": payload["schema_version"],
-                    "status": "too_large",
-                    "error": "edge_explain_exceeds_max_bytes",
-                    "next_actions": ["Increase max_bytes and retry the exact Edge id."],
-                }
+            if json_size(payload) > max_bytes:
+                return _failure(
+                    payload["schema_version"], "too_large",
+                    error="edge_explain_exceeds_max_bytes",
+                    next_actions=["Increase max_bytes and retry the exact Edge id."],
+                )
             return payload
         if view.enforcement_active:
-            try:
-                return build_resolved_explain(
-                    view,
-                    ref,
-                    max_bytes=max_bytes,
-                    schema_version=MCP_EXPLAIN_SCHEMA,
-                )
-            except ValueError as exc:
-                return {
-                    "ok": False,
-                    "schema_version": MCP_EXPLAIN_SCHEMA,
-                    "status": "invalid",
-                    "error": "invalid_explain_request",
-                    "details": [str(exc)],
-                }
+            return _resolved_read("explain", MCP_EXPLAIN_SCHEMA, build_resolved_explain, view, ref, max_bytes=max_bytes)
         resolution = compiled.resolve_reference(ref)
         if resolution.status == "ambiguous":
             duplicate_full_id = bool(
                 ":" in ref and len(compiled.occurrences_by_id.get(ref, ())) > 1)
-            return {
-                "ok": False,
-                "schema_version": schema,
-                "status": "ambiguous",
-                "error": (
+            return _failure(
+                schema, "ambiguous",
+                error=(
                     "duplicate_declaration_id"
                     if duplicate_full_id else "ambiguous_reference"),
-                "id": ref,
-                "candidate_ids": sorted(set(resolution.candidate_ids)),
-                "occurrences": len(
+                id=ref,
+                candidate_ids=sorted(set(resolution.candidate_ids)),
+                occurrences=len(
                     compiled.occurrences_by_id.get(ref, ()))
                     if duplicate_full_id else len(resolution.candidate_ids),
-                "next_actions": [
+                next_actions=[
                     "Fix duplicate declaration ids in source before explaining "
                     "this id."
                     if duplicate_full_id else
                     "Pass a unique full declaration id (type:name)."
                 ],
-            }
+            )
         d = resolution.declaration
         if d is None:
-            return {
-                "ok": False,
-                "schema_version": schema,
-                "status": "not_found",
-                "id": ref,
-                "next_actions": ["Call memory_list to browse available declaration ids."],
-            }
+            return _failure(
+                schema, "not_found",
+                id=ref,
+                next_actions=["Call memory_list to browse available declaration ids."],
+            )
         referenced_by = [
             {"id": edge.source_id, "relation": edge.relation}
             for edge in compiled.legacy_incoming(d)
         ]
-        return {
-            "ok": True,
-            "schema_version": schema,
-            "status": "ok",
-            "declaration": {
-                "id": d.id,
-                "type": d.kind,
-                "kind": d.kind,
-                "runtime_role": d.runtime_role,
-                "capabilities": sorted(d.capabilities),
-                "name": d.name,
-                "module": d.module,
-                "status": d.status,
-                "subject": d.subject,
-                "force": d.force,
-                "scope": d.scope,
-                "confidence": d.confidence,
-                "lifecycle": d.lifecycle,
-                "access_policy": d.access_policy,
-                "claim": d.claim_text,
-                "file": d.file,
-                "line": d.line,
+        return _success(
+            schema,
+            declaration={
+                **_declaration_fields(d, "id", "type", "kind", "runtime_role", "capabilities", "name",
+                                      "module", "status", "subject", "force", "scope", "confidence",
+                                      "lifecycle", "access_policy", "claim", "file", "line"),
                 "relations": d.relations(),
                 "referenced_by": referenced_by,
                 "evidence": d.evidence or {},
                 "fields": {k: v for k, v in d.fields.items() if k != "evidence"},
             },
-            "rendered_text": explain_text(compiled, ref),
-            "boundary": (
+            rendered_text=explain_text(compiled, ref),
+            boundary=(
                 "evidence.quote and source anchor this declaration to its origin; "
                 "cite the declaration id, do not paraphrase it as your own inference."
             ),
-        }
+        )
 
     def check(
         self,
@@ -1012,68 +958,42 @@ class MemdslMCPService:
         task_text = str(task or "").strip()
         candidate_text = str(candidate or "").strip()
         if not task_text or not candidate_text:
-            return {
-                "ok": False,
-                "schema_version": schema,
-                "status": "invalid",
-                "error": "task_and_candidate_required",
-                "next_actions": [
+            return _failure(
+                schema, "invalid",
+                error="task_and_candidate_required",
+                next_actions=[
                     "Provide both the attempted task and the candidate action or draft.",
                 ],
-            }
-        try:
-            compiled = self.compiled_workspace()
-        except (ParseError, SchemaError) as exc:
-            return self._workspace_error(schema, exc)
+            )
+        compiled, error = self._compile_for_read(schema)
+        if error is not None:
+            return error
         view = self.resolved_view(compiled)
         if view.enforcement_active:
-            try:
-                return build_resolved_check(
-                    view,
-                    task_text,
-                    candidate_text,
-                    subject=subject,
-                    scope=scope,
-                    exceptions=exceptions,
-                    max_bytes=max_bytes,
-                    schema_version=MCP_CHECK_SCHEMA,
-                )
-            except ValueError as exc:
-                return {
-                    "ok": False,
-                    "schema_version": MCP_CHECK_SCHEMA,
-                    "status": "invalid",
-                    "error": "invalid_check_request",
-                    "details": [str(exc)],
-                }
+            return _resolved_read(
+                "check", MCP_CHECK_SCHEMA, build_resolved_check, view, task_text, candidate_text,
+                subject=subject, scope=scope, exceptions=exceptions, max_bytes=max_bytes,
+            )
         pack = check_compliance(
             compiled, task_text, candidate_text,
             subject=subject or None,
             scope=scope or None,
             exceptions=list(exceptions or []),
         )
-        next_actions = []
-        if pack.verdict == "block":
-            next_actions.append(
-                "Do not use the candidate. Revise it to remove every cited violation, then call memory_check again.")
-        elif pack.verdict == "needs_review":
-            next_actions.append(
-                "Do not assume approval. Route each unknown constraint to a human or semantic evaluator.")
-        else:
-            next_actions.append(
-                "The deterministic guard checks passed; continue to respect the cited MUST declarations.")
-        return {
-            "ok": True,
-            "schema_version": schema,
-            "status": pack.verdict,
-            "compliance_pack": pack.as_dict(),
-            "rendered_text": pack.render_text(),
-            "boundary": (
+        next_action = {
+            "block": "Do not use the candidate. Revise it to remove every cited violation, then call memory_check again.",
+            "needs_review": "Do not assume approval. Route each unknown constraint to a human or semantic evaluator.",
+        }.get(pack.verdict, "The deterministic guard checks passed; continue to respect the cited MUST declarations.")
+        return _success(
+            schema, pack.verdict,
+            compliance_pack=pack.as_dict(),
+            rendered_text=pack.render_text(),
+            boundary=(
                 "BLOCK forbids the candidate. NEEDS_REVIEW is not approval: it means "
                 "an applicable natural-language constraint lacks a deterministic guard."
             ),
-            "next_actions": next_actions,
-        }
+            next_actions=[next_action],
+        )
 
     def list_declarations(
         self,
@@ -1089,10 +1009,9 @@ class MemdslMCPService:
     ) -> dict:
         self.require_scope(SUMMARY_SCOPE)
         schema = "memdsl.mcp.list.v1"
-        try:
-            compiled = self.compiled_workspace()
-        except (ParseError, SchemaError) as exc:
-            return self._workspace_error(schema, exc)
+        compiled, error = self._compile_for_read(schema)
+        if error is not None:
+            return error
         view = self.resolved_view(compiled)
         requested_type = memory_type or kind
         if (
@@ -1100,81 +1019,44 @@ class MemdslMCPService:
             and requested_type in {"relation_edge", "explicit_edge"}
         ):
             if subject:
-                return {
-                    "ok": False,
-                    "schema_version": "memdsl.mcp.list.explicit-edge.experimental.v1",
-                    "status": "invalid",
-                    "error": "explicit_edges_do_not_use_subject_filter",
-                }
+                return _failure(
+                    "memdsl.mcp.list.explicit-edge.experimental.v1", "invalid",
+                    error="explicit_edges_do_not_use_subject_filter",
+                )
             if cursor:
-                return {
-                    "ok": False,
-                    "schema_version": "memdsl.mcp.list.explicit-edge.experimental.v1",
-                    "status": "invalid",
-                    "error": "explicit_edge_cursor_not_supported",
-                }
+                return _failure(
+                    "memdsl.mcp.list.explicit-edge.experimental.v1", "invalid",
+                    error="explicit_edge_cursor_not_supported",
+                )
             limit = _clamp_int(limit, 1, 500, 100)
             byte_limit = _clamp_int(
                 max_bytes, 1024, 1024 * 1024, DEFAULT_READ_MAX_BYTES)
             catalog = build_explicit_edge_catalog(
                 view, include_inactive=include_inactive)
-            payload = {
-                "ok": True,
-                "schema_version": "memdsl.mcp.list.explicit-edge.experimental.v1",
-                "status": "ok",
-                "total": catalog["total"],
-                "items": [],
-                "truncated": catalog["total"] > limit,
-                "boundary": catalog["boundary"],
-                "next_actions": [
+            payload = _success(
+                "memdsl.mcp.list.explicit-edge.experimental.v1",
+                total=catalog["total"],
+                items=[],
+                truncated=catalog["total"] > limit,
+                boundary=catalog["boundary"],
+                next_actions=[
                     "Call memory_explain with an exact relation_edge:<id>."
                 ],
-            }
+            )
             for item in catalog["edges"][:limit]:
                 candidate = dict(payload)
                 candidate["items"] = payload["items"] + [item]
-                if len(json.dumps(
-                        candidate, ensure_ascii=False, sort_keys=True,
-                        separators=(",", ":")).encode("utf-8")) > byte_limit:
+                if json_size(candidate) > byte_limit:
                     payload["truncated"] = True
                     break
                 payload["items"].append(item)
             return payload
         if view.enforcement_active:
-            try:
-                return build_resolved_list(
-                    view,
-                    kind=kind,
-                    memory_type=memory_type,
-                    subject=subject,
-                    limit=limit,
-                    max_bytes=max_bytes,
-                    cursor=cursor,
-                    include_provisional=True,
-                    include_quarantined_metadata=include_quarantined_metadata,
-                    schema_version=MCP_LIST_SCHEMA,
-                )
-            except ResolvedCursorError as exc:
-                return {
-                    "ok": False,
-                    "schema_version": MCP_LIST_SCHEMA,
-                    "status": exc.code,
-                    "error": exc.code,
-                    "details": [str(exc)],
-                    "next_actions": [
-                        "Restart list pagination from the first page."
-                        if exc.code == "cursor_stale" else
-                        "Reuse the cursor only with the original list filters."
-                    ],
-                }
-            except ValueError as exc:
-                return {
-                    "ok": False,
-                    "schema_version": MCP_LIST_SCHEMA,
-                    "status": "invalid",
-                    "error": "invalid_list_request",
-                    "details": [str(exc)],
-                }
+            return _resolved_read(
+                "list", MCP_LIST_SCHEMA, build_resolved_list, view, kind=kind, memory_type=memory_type,
+                subject=subject, limit=limit, max_bytes=max_bytes, cursor=cursor,
+                include_provisional=True, include_quarantined_metadata=include_quarantined_metadata,
+            )
         limit = _clamp_int(limit, 1, 500, 100)
         pool = (
             compiled.declarations
@@ -1187,49 +1069,36 @@ class MemdslMCPService:
             if subject and d.subject != subject:
                 continue
             items.append({
-                "id": d.id,
-                "type": d.kind,
-                "kind": d.kind,
-                "runtime_role": d.runtime_role,
-                "capabilities": sorted(d.capabilities),
-                "subject": d.subject,
-                "scope": d.scope,
-                "status": d.status,
+                **_declaration_fields(d, "id", "type", "kind", "runtime_role", "capabilities",
+                                      "subject", "scope", "status"),
                 "claim": _truncate(d.claim_text, 200),
                 "file": d.file,
                 "line": d.line,
                 "has_evidence": bool(d.evidence),
             })
-        return {
-            "ok": True,
-            "schema_version": schema,
-            "status": "ok",
-            "total": len(items),
-            "items": items[:limit],
-            "next_actions": ["Call memory_explain on an id to see its evidence and relations."],
-        }
+        return _success(
+            schema,
+            total=len(items),
+            items=items[:limit],
+            next_actions=["Call memory_explain on an id to see its evidence and relations."],
+        )
 
     def list_types(self) -> dict:
         self.require_scope(SUMMARY_SCOPE)
         schema = "memdsl.mcp.types.v1"
-        try:
-            compiled = self.compiled_workspace()
-        except (ParseError, SchemaError) as exc:
-            return self._workspace_error(schema, exc)
-        items = []
-        for descriptor in compiled.registry.descriptors():
-            items.append(descriptor.as_dict())
-        payload = {
-            "ok": True,
-            "schema_version": schema,
-            "status": "ok",
-            "total": len(items),
-            "schema_files": list(compiled.registry.schema_files),
-            "types": items,
-            "next_actions": [
+        compiled, error = self._compile_for_read(schema)
+        if error is not None:
+            return error
+        items = [descriptor.as_dict() for descriptor in compiled.registry.descriptors()]
+        payload = _success(
+            schema,
+            total=len(items),
+            schema_files=list(compiled.registry.schema_files),
+            types=items,
+            next_actions=[
                 "Choose a loaded domain type whose runtime_role and required_fields match the memory being proposed.",
             ],
-        }
+        )
         if compiled.workspace.explicit_edges_enabled:
             payload["schema_version"] = (
                 "memdsl.mcp.types.explicit-edge.experimental.v1")
@@ -1243,120 +1112,53 @@ class MemdslMCPService:
     def lint_workspace(self) -> dict:
         self.require_scope(SUMMARY_SCOPE)
         schema = "memdsl.mcp.lint.v1"
-        try:
-            compiled = self.compiled_workspace()
-        except (ParseError, SchemaError) as exc:
-            return self._workspace_error(schema, exc)
+        compiled, error = self._compile_for_read(schema)
+        if error is not None:
+            return error
         ws = compiled.workspace
         diags = lint(compiled)
         view = self.resolved_view(compiled)
-        visible_keys = {
-            (
-                item.code, item.severity, item.message,
-                item.file, item.line, item.decl_id,
-            )
-            for item in view.visible_diagnostics()
-        }
-        if ws.explicit_edges_enabled:
-            edge_catalog = build_explicit_edge_catalog(
-                view, include_inactive=True)
+        visible_keys = {_diagnostic_key(item) for item in view.visible_diagnostics()}
         if ws.explicit_edges_enabled or view.enforcement_active:
-            diags = [
-                item for item in diags
-                if (
-                    item.code, item.severity, item.message,
-                    item.file, item.line, item.decl_id,
-                ) in visible_keys
-            ]
-        errors = sum(1 for d in diags if d.severity == "error")
-        warnings = sum(1 for d in diags if d.severity == "warning")
+            diags = [item for item in diags if _diagnostic_key(item) in visible_keys]
+        errors = sum(d.severity == "error" for d in diags)
+        warnings = sum(d.severity == "warning" for d in diags)
+        if view.enforcement_active:
+            envelope = view.envelope()
+            rows = envelope.pop("diagnostics")
+            details = envelope["diagnostic_summary"]
+            summary = {key: details[key] for key in ("total", "errors", "warnings")}
+            summary["view"] = {**details, "codes": dict(details["codes"])}
+            schema = "memdsl.mcp.lint.v2"
+        else:
+            rows = [item.as_dict() for item in diags]
+            summary = {
+                "total": len(diags),
+                "errors": errors,
+                "warnings": warnings,
+                "compiler": diagnostic_summary([
+                    item for item in compiled.diagnostics if _diagnostic_key(item) in visible_keys]),
+            }
         payload = {
             "ok": errors == 0 and not view.blocked,
-            "schema_version": (
-                "memdsl.mcp.lint.v2" if view.enforcement_active else schema),
+            "schema_version": schema,
             "status": (
                 "compiler_error" if view.blocked
                 else "ok" if errors == 0 else "errors"),
             "declarations": len(ws.declarations),
             "errors": errors,
             "warnings": warnings,
-            "diagnostic_summary": {
-                "total": len(diags),
-                "errors": errors,
-                "warnings": warnings,
-                "compiler": diagnostic_summary([
-                    item for item in compiled.diagnostics
-                    if (
-                        item.code, item.severity, item.message,
-                        item.file, item.line, item.decl_id,
-                    ) in visible_keys
-                ]),
-            },
-            "diagnostics": [
-                {
-                    "code": d.code,
-                    "severity": d.severity,
-                    "message": d.message,
-                    "file": (
-                        os.path.basename(d.file)
-                        if view.enforcement_active else d.file),
-                    "line": d.line,
-                    "decl_id": d.decl_id,
-                }
-                for d in diags
-            ],
+            "diagnostic_summary": summary,
+            "diagnostics": rows,
             "boundary": "Diagnostics describe the memory source; fixing it is a human edit, not an MCP write.",
         }
         if view.enforcement_active:
-            safe_view_envelope = view.envelope(include_diagnostics=True)
-            safe_view_diagnostics = list(view.visible_diagnostics())
-            payload["diagnostics"] = safe_view_envelope["diagnostics"]
-            safe_codes = {}
-            for item in payload["diagnostics"]:
-                code = str(item.get("code", ""))
-                safe_codes[code] = safe_codes.get(code, 0) + 1
-            payload["diagnostic_summary"] = {
-                "total": len(payload["diagnostics"]),
-                "errors": sum(
-                    1 for item in payload["diagnostics"]
-                    if item.get("severity") == "error"),
-                "warnings": sum(
-                    1 for item in payload["diagnostics"]
-                    if item.get("severity") == "warning"),
-                "view": {
-                    "total": len(payload["diagnostics"]),
-                    "errors": sum(
-                        1 for item in payload["diagnostics"]
-                        if item.get("severity") == "error"),
-                    "warnings": sum(
-                        1 for item in payload["diagnostics"]
-                        if item.get("severity") == "warning"),
-                    "codes": dict(sorted(safe_codes.items())),
-                    "blocking": sum(
-                        1 for item in safe_view_diagnostics
-                        if item in view.blocking_diagnostics),
-                    "enforced": sum(
-                        1 for item in safe_view_diagnostics
-                        if item.enforcement_scope != "report"),
-                },
-            }
-            safe_view_envelope["diagnostic_summary"] = {
-                **diagnostic_summary(safe_view_diagnostics),
-                "blocking": sum(
-                    1 for item in safe_view_diagnostics
-                    if item in view.blocking_diagnostics),
-                "enforced": sum(
-                    1 for item in safe_view_diagnostics
-                    if item.enforcement_scope != "report"),
-            }
-            safe_view_envelope.pop("diagnostics", None)
-            payload["view"] = safe_view_envelope
+            payload["view"] = envelope
         if ws.explicit_edges_enabled:
-            payload["schema_version"] = (
-                "memdsl.mcp.lint.explicit-edge.experimental.v1")
-            payload["explicit_edges"] = edge_catalog["total"]
-            payload["edge_events"] = sum(
-                len(item["events"]) for item in edge_catalog["edges"])
+            catalog = build_explicit_edge_catalog(view, include_inactive=True)
+            payload["schema_version"] = "memdsl.mcp.lint.explicit-edge.experimental.v1"
+            payload["explicit_edges"] = catalog["total"]
+            payload["edge_events"] = sum(len(item["events"]) for item in catalog["edges"])
         return payload
 
     # ---- governed writes ----
@@ -1371,20 +1173,16 @@ class MemdslMCPService:
         try:
             policy = load_policy(self.review_store.staging_dir, registry=ws.registry)
         except PolicyError as exc:
-            return {
-                "ok": False,
-                "schema_version": schema,
-                "status": "policy_invalid",
-                "error": "policy_invalid",
-                "details": [str(exc)],
-                "boundary": (
+            return _diagnostic_failure(
+                schema, "policy_invalid", str(exc),
+                boundary=(
                     "A configured policy is invalid. Nothing was staged or "
                     "approved; fix or remove policy.json before retrying."
                 ),
-                "next_actions": [
+                next_actions=[
                     "Run `memdsl review policy validate <workspace>` and fix every error."
                 ],
-            }
+            )
         write_auto = self._write_auto_granted()
         context = self._proposal_context(ws, source) if policy is not None else None
         try:
@@ -1400,49 +1198,39 @@ class MemdslMCPService:
                 evidence_verifier=self.evidence_verifier,
             )
         except PolicyError as exc:
-            return {
-                "ok": False,
-                "schema_version": schema,
-                "status": "policy_invalid",
-                "error": "policy_invalid",
-                "details": [str(exc)],
-                "boundary": (
+            return _diagnostic_failure(
+                schema, "policy_invalid", str(exc),
+                boundary=(
                     "The review policy or its automatic target is unsafe. "
                     "Nothing was auto-approved."
                 ),
-                "next_actions": [
+                next_actions=[
                     "Run `memdsl review policy validate <workspace>` and correct the policy."
                 ],
-            }
+            )
         except AuditLogError as exc:
-            return {
-                "ok": False,
-                "schema_version": schema,
-                "status": "audit_invalid",
-                "error": "audit_invalid",
-                "details": [str(exc)],
-                "boundary": (
+            return _diagnostic_failure(
+                schema, "audit_invalid", str(exc),
+                boundary=(
                     "The append-only audit cannot be replayed reliably, so "
                     "policy routing failed closed before automatic approval."
                 ),
-                "next_actions": [
+                next_actions=[
                     "Inspect and repair the audit log without deleting valid history."
                 ],
-            }
+            )
         if not result["ok"]:
-            return {
-                "ok": False,
-                "schema_version": schema,
-                "status": "invalid",
-                "errors": result.get("errors", []),
-                "warnings": result.get("warnings", []),
-                "boundary": PROPOSE_BOUNDARY,
-                "next_actions": [
+            return _failure(
+                schema, "invalid",
+                errors=result.get("errors", []),
+                warnings=result.get("warnings", []),
+                boundary=PROPOSE_BOUNDARY,
+                next_actions=[
                     "Fix the declaration source: it must parse to exactly one declaration "
                     "and pass lint against the live workspace (types with the "
                     "requires_evidence capability need a verbatim evidence quote).",
                 ],
-            }
+            )
         route = str(result.get("route") or "queued")
         rule = str(result.get("rule") or result.get("route_rule") or "no_policy")
         reason_codes = list(result.get("reason_codes") or (
@@ -1461,157 +1249,124 @@ class MemdslMCPService:
             next_actions = [
                 "Use the returned existing proposal or declaration id; do not resubmit it."
             ]
+        elif is_explicit_edge:
+            boundary = (
+                "An explicit Edge proposal is not graph authority. The "
+                "immutable Phase 6 floor requires human confirmation in a "
+                "dedicated Edge target file; pending records are never served."
+            )
+            next_actions = [
+                "Use `memdsl edge confirm <workspace> "
+                f"{result.get('proposal_id', '')}` after human review."
+            ]
         else:
-            if is_explicit_edge:
-                boundary = (
-                    "An explicit Edge proposal is not graph authority. The "
-                    "immutable Phase 6 floor requires human confirmation in a "
-                    "dedicated Edge target file; pending records are never served."
-                )
-                next_actions = [
-                    "Use `memdsl edge confirm <workspace> "
-                    f"{result.get('proposal_id', '')}` after human review."
-                ]
-            else:
-                boundary = (
-                    PROPOSE_BOUNDARY
-                    + (f" Routing reason: {reason_codes[0]}."
-                       if reason_codes else "")
-                )
-                next_actions = [
-                    "Tell the user the proposal is pending and how to review it: "
-                    "`memdsl review list <workspace>` then "
-                    f"`memdsl review approve <workspace> {result.get('proposal_id', '')} --into <file.mem>`.",
-                ]
-        payload = {
-            "ok": True,
-            "schema_version": schema,
-            "status": result.get("status", "pending_review"),
-            "route": route,
-            "proposal_id": result.get("proposal_id", ""),
-            "declaration_id": result.get("declaration_id", ""),
-            "path": result.get("path", ""),
-            "rule": rule,
-            "reason_codes": reason_codes,
-            "assessment_hash": result.get("assessment_hash", ""),
-            "eligible_route": result.get("eligible_route", route),
-            "warnings": result.get("warnings", []),
-            "boundary": boundary,
-            "next_actions": next_actions,
-        }
-        if result.get("merged_into"):
-            payload["merged_into"] = result["merged_into"]
-        if result.get("content_hash"):
-            payload["content_hash"] = result["content_hash"]
-        if result.get("policy_hash"):
-            payload["policy_hash"] = result["policy_hash"]
-        if result.get("duplicate_of"):
-            payload["duplicate_of"] = result["duplicate_of"]
-        if result.get("approval_error"):
-            payload["approval_error"] = result["approval_error"]
+            boundary = (
+                PROPOSE_BOUNDARY
+                + (f" Routing reason: {reason_codes[0]}."
+                   if reason_codes else "")
+            )
+            next_actions = [
+                "Tell the user the proposal is pending and how to review it: "
+                "`memdsl review list <workspace>` then "
+                f"`memdsl review approve <workspace> {result.get('proposal_id', '')} --into <file.mem>`.",
+            ]
+        payload = _success(
+            schema, result.get("status", "pending_review"),
+            route=route,
+            proposal_id=result.get("proposal_id", ""),
+            declaration_id=result.get("declaration_id", ""),
+            path=result.get("path", ""),
+            rule=rule,
+            reason_codes=reason_codes,
+            assessment_hash=result.get("assessment_hash", ""),
+            eligible_route=result.get("eligible_route", route),
+            warnings=result.get("warnings", []),
+            boundary=boundary,
+            next_actions=next_actions,
+        )
+        for key in ("merged_into", "content_hash", "policy_hash", "duplicate_of", "approval_error"):
+            if result.get(key):
+                payload[key] = result.get(key)
         return payload
 
     def list_proposals(self, *, status: str = "pending", limit: int = 50) -> dict:
         self.require_scope(SUMMARY_SCOPE)
         schema = "memdsl.mcp.review_list.v1"
         if status not in ("pending", "approved", "rejected", "all"):
-            return {
-                "ok": False,
-                "schema_version": schema,
-                "status": "invalid",
-                "error": "status must be pending, approved, rejected, or all",
-            }
+            return _failure(
+                schema, "invalid",
+                error="status must be pending, approved, rejected, or all",
+            )
         limit = _clamp_int(limit, 1, 200, 50)
         try:
             audit = self.review_store.audit_entries(strict=True)
         except AuditLogError as exc:
-            return {
-                "ok": False,
-                "schema_version": schema,
-                "status": "audit_invalid",
-                "error": "audit_invalid",
-                "details": [str(exc)],
-            }
+            return _diagnostic_failure(schema, "audit_invalid", str(exc))
         metadata = proposal_review_metadata(audit)
-        proposals = []
-        for proposal in self.review_store.list(status=status):
-            summary = proposal.summary()
-            review = metadata.get(proposal.id, {})
-            summary.update({
-                "route": review.get("route", "legacy_unknown"),
-                "rule": review.get("rule", "legacy_unknown"),
-                "assessment_hash": review.get("assessment_hash", ""),
-                "content_hash": review.get("content_hash", ""),
-                "post_review_verdict": review.get("post_review_verdict", ""),
-            })
-            proposals.append(summary)
-        return {
-            "ok": True,
-            "schema_version": schema,
-            "status": "ok",
-            "filter": status,
-            "total": len(proposals),
-            "proposals": proposals[:limit],
-            "boundary": (
+        proposals = [
+            proposal_summary(proposal, metadata.get(proposal.id, {}))
+            for proposal in self.review_store.list(status=status)
+        ]
+        return _success(
+            schema,
+            filter=status,
+            total=len(proposals),
+            proposals=proposals[:limit],
+            boundary=(
                 "Pending proposals remain invisible. Policy-approved candidate "
                 "assertions are PROVISIONAL and may receive a later human "
                 "confirm or flag; high-risk and superseding writes require a "
                 "human decision."
             ),
-            "next_actions": [
+            next_actions=[
                 "Use the memdsl review CLI for approve/reject, digest, stats, "
                 "and post-review audit decisions.",
             ],
-        }
+        )
 
     # ---- source resources ----
 
     def list_files(self) -> dict:
         self.require_scope(SUMMARY_SCOPE)
         schema = "memdsl.mcp.files.v1"
-        try:
-            compiled = self.compiled_workspace()
-        except (ParseError, SchemaError) as exc:
-            return self._workspace_error(schema, exc)
+        compiled, error = self._compile_for_read(schema)
+        if error is not None:
+            return error
         ws = compiled.workspace
         view = self.resolved_view(compiled)
-        per_file: dict = {}
-        for d in ws.declarations:
-            per_file[d.file] = per_file.get(d.file, 0) + 1
-        readable_files = self.readable_mem_files(view)
-        files = []
-        for i, path in enumerate(readable_files):
-            item = {
-                "file_id": str(i),
-                "path": (
-                    os.path.basename(path) if view.enforcement_active else path),
-                "declarations": per_file.get(path, 0),
-            }
-            files.append(item)
-        return {
-            "ok": True,
-            "schema_version": (
-                "memdsl.mcp.files.v2" if view.enforcement_active else schema),
-            "status": "ok",
-            "files": files,
-            "next_actions": ["Read memdsl://file/{file_id} for the raw .mem source."],
-        }
+        per_file = Counter(d.file for d in ws.declarations)
+        files = [
+            {"file_id": str(i),
+             "path": os.path.basename(path) if view.enforcement_active else path,
+             "declarations": per_file[path]}
+            for i, path in enumerate(self.readable_mem_files(view))
+        ]
+        return _success(
+            "memdsl.mcp.files.v2" if view.enforcement_active else schema,
+            files=files,
+            next_actions=["Read memdsl://file/{file_id} for the raw .mem source."],
+        )
 
     def read_file(self, file_id: str) -> dict:
         self.require_scope(SUMMARY_SCOPE)
         schema = "memdsl.mcp.file.v1"
-        try:
-            compiled = self.compiled_workspace()
-        except (ParseError, SchemaError) as exc:
-            return self._workspace_error(schema, exc)
+        compiled, error = self._compile_for_read(schema)
+        if error is not None:
+            return error
         view = self.resolved_view(compiled)
         all_files = self.mem_files()
         files = self.readable_mem_files(view)
         ref = str(file_id or "").strip()
         index: Optional[int] = None
-        if ref.isdigit() and int(ref) < len(files):
-            index = int(ref)
-        else:
+        if ref.isdecimal():
+            number = 0
+            for digit in ref:
+                number = number * 10 + int(digit)
+                if number >= len(files):
+                    break
+            else:
+                index = number
+        if index is None:
             for i, path in enumerate(files):
                 if ref and (path == ref or os.path.basename(path) == ref):
                     index = i
@@ -1621,80 +1376,86 @@ class MemdslMCPService:
                 ref and (path == ref or os.path.basename(path) == ref)
                 for path in all_files if path not in files
             ):
-                return {
-                    "ok": False,
-                    "schema_version": "memdsl.mcp.file.v2",
-                    "status": "unauthorized",
-                    "file_id": ref,
-                    "next_actions": [
+                return _failure(
+                    "memdsl.mcp.file.v2", "unauthorized",
+                    file_id=ref,
+                    next_actions=[
                         "Use a trusted principal authorized for every declaration "
                         "in the requested source file."
                     ],
-                }
-            return {
-                "ok": False,
-                "schema_version": schema,
-                "status": "not_found",
-                "file_id": ref,
-                "next_actions": ["Read memdsl://files for valid file ids."],
-            }
+                )
+            return _failure(
+                schema, "not_found",
+                file_id=ref,
+                next_actions=["Read memdsl://files for valid file ids."],
+            )
         path = files[index]
         try:
             content = open(path, "r", encoding="utf-8").read()
         except OSError as exc:
-            return {
-                "ok": False,
-                "schema_version": schema,
-                "status": "read_error",
-                "file_id": ref,
-                "error": str(exc),
-            }
-        return {
-            "ok": True,
-            "schema_version": (
-                "memdsl.mcp.file.v2" if view.enforcement_active else schema),
-            "status": "ok",
-            "file_id": str(index),
-            "path": os.path.basename(path) if view.enforcement_active else path,
-            "content": content,
-        }
+            return _failure(
+                schema, "read_error",
+                file_id=ref,
+                error=str(exc),
+            )
+        return _success(
+            "memdsl.mcp.file.v2" if view.enforcement_active else schema,
+            file_id=str(index),
+            path=os.path.basename(path) if view.enforcement_active else path,
+            content=content,
+        )
+
+
+def _success(schema: str, status: str = "ok", **fields) -> dict:
+    return {"ok": True, "schema_version": schema, "status": status, **fields}
+
+
+def _failure(schema: str, status: str, **fields) -> dict:
+    """Common prefix for failed MCP operations, followed by surface-specific fields."""
+    return {"ok": False, "schema_version": schema, "status": status, **fields}
+
+
+def _diagnostic_failure(schema: str, code: str, message: str, **fields) -> dict:
+    return _failure(schema, code, error=code, details=[message], **fields)
+
+
+def _invalid_request(schema: str, error: str, message: str, **fields) -> dict:
+    return _failure(schema, "invalid", error=error, details=[message], **fields)
+
+
+def _cursor_failure(schema, surface, exc):
+    reuse = {
+        "catalog": "Reuse the cursor only with the original filters, order, and representation.",
+        "trace": "Reuse the cursor only with the original Trace request.",
+        "list": "Reuse the cursor only with the original list filters.",
+    }
+    label = surface if surface == "list" else surface.title()
+    action = f"Restart {label} pagination from the first page." if exc.code == "cursor_stale" else reuse[surface]
+    return _diagnostic_failure(schema, exc.code, str(exc), next_actions=[action])
+
+
+def _resolved_read(surface, schema, build, *args, **options):
+    try:
+        return build(*args, **options, schema_version=schema)
+    except ValueError as exc:
+        if surface == "list" and isinstance(exc, ResolvedCursorError):
+            return _cursor_failure(schema, surface, exc)
+        fields = {"next_actions": ["Correct the query budget and retry."]} if surface == "query" else {}
+        return _invalid_request(schema, f"invalid_{surface}_request", str(exc), **fields)
 
 
 def _automatic_review_ids(entries: Sequence[dict]) -> tuple:
-    automatic = {
-        str(entry.get("proposal_id", ""))
-        for entry in entries
-        if entry.get("action") == "approve"
-        and str(entry.get("by", "")).startswith("policy:")
-        and entry.get("proposal_id")
-    }
-    reviewed = {
-        str(entry.get("proposal_id", ""))
-        for entry in entries
-        if entry.get("action") == "post_review"
-        and entry.get("verdict") in ("confirm", "flag")
-        and entry.get("proposal_id")
-    }
+    automatic, reviewed = set(), set()
+    for entry in entries:
+        proposal_id = entry.get("proposal_id")
+        if not proposal_id:
+            continue
+        action = entry.get("action")
+        if action == "approve" and str(entry.get("by", "")).startswith("policy:"):
+            automatic.add(str(proposal_id))
+        elif action == "post_review" and entry.get("verdict") in ("confirm", "flag"):
+            reviewed.add(str(proposal_id))
     return automatic, reviewed
-
-
-def _automatic_route_reservation_ids(
-    entries: Sequence[dict], day: str,
-) -> set:
-    """Replay the same route reservations used by ReviewStore's daily quota."""
-    return {
-        str(entry.get("proposal_id", ""))
-        for entry in entries
-        if str(entry.get("ts", ""))[:10] == day
-        and entry.get("action") == "route"
-        and entry.get("decision") == "auto_approve"
-        and entry.get("proposal_id")
-    }
-
-
-def _callable_name(value: object) -> str:
-    name = getattr(value, "__name__", "")
-    return " ".join(name.split()) if isinstance(name, str) else ""
 
 
 def _clamp_int(value, minimum: int, maximum: int, default: int) -> int:
@@ -1703,9 +1464,3 @@ def _clamp_int(value, minimum: int, maximum: int, default: int) -> int:
     except (TypeError, ValueError):
         parsed = default
     return max(minimum, min(maximum, parsed))
-
-
-def _truncate(text: str, max_chars: int) -> str:
-    if len(text) <= max_chars:
-        return text
-    return text[: max_chars - 1] + "…"

@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import tempfile
+from pathlib import Path
 from typing import List
 
 from memdsl import __version__
@@ -60,8 +61,10 @@ from memdsl.query import (
     render_memory_map_text,
 )
 from memdsl.policy import POLICY_FILENAME, PolicyError, ReviewPolicy, load_policy
-from memdsl.review import AuditLogError, Proposal, ReviewStore, staging_dir_for
+from memdsl.review import AuditLogError, Proposal, ReviewStore, _atomic_output, staging_dir_for
 from memdsl.review_reporting import (
+    REVIEW_FIELDS as _REVIEW_FIELDS,
+    proposal_summary,
     proposal_review_metadata,
     record_post_review,
     review_digest,
@@ -88,60 +91,75 @@ DEFAULT_REVIEW_POLICY = {
 }
 
 
-_REVIEW_SCHEMAS = {
-    "list": "memdsl.review.list.v1",
-    "show": "memdsl.review.show.v1",
-    "audit": "memdsl.review.audit.v1",
-    "digest": "memdsl.review.digest.v1",
-    "stats": "memdsl.review.stats.v1",
-}
+_VERDICT_EXIT = {"allow": 0, "block": 1, "needs_review": 2}
 
 
 def _review_summary(proposal: Proposal, review: dict) -> dict:
     """Flatten one proposal summary with its latest review metadata."""
-    summary = proposal.summary()
-    summary.update({
-        "route": review.get("route", "legacy_unknown"),
-        "rule": review.get("rule", "legacy_unknown"),
-        "assessment_hash": review.get("assessment_hash", ""),
-        "content_hash": review.get("content_hash", ""),
-        "post_review_verdict": review.get("post_review_verdict", ""),
-        "post_review_reason": review.get("post_review_reason", ""),
-    })
-    return summary
+    return proposal_summary(proposal, review, fields=_REVIEW_FIELDS)
 
 
-def _audit_invalid(args: argparse.Namespace, schema: str, exc: Exception) -> int:
-    """Report a strict audit failure in the format the caller asked for."""
-    if args.json:
-        print(json.dumps({
-            "schema_version": schema,
-            "ok": False,
-            "status": "audit_invalid",
-            "error": "audit_invalid",
-            "details": [str(exc)],
-        }, indent=2, ensure_ascii=False))
+def _json_text(payload: object) -> str:
+    return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def _failure(message: str, code: int = 1) -> int:
+    print(message, file=sys.stderr)
+    return code
+
+
+def _request_error(args, status, detail, message, *, error=None, schema=None, code=1):
+    """Preserve navigation and review error envelopes and their text forms."""
+    if not args.json:
+        return _failure(message, code)
+    if schema is None:
+        payload = {"schema_version": f"memdsl.review.{args.action}.v1", "ok": False}
     else:
-        print(f"audit invalid: {exc}", file=sys.stderr)
+        payload = {"schema_version": schema}
+    payload.update(status=status, error=error or status, details=[str(detail)])
+    print(_json_text(payload))
+    return code
+
+
+def _options(args, *names):
+    return {name: getattr(args, name) for name in names}
+
+
+def _merge_target(args, filename):
+    if args.into:
+        return args.into
+    path = os.path.abspath(args.paths[0])
+    return os.path.join(path if os.path.isdir(path) else os.path.dirname(path), filename)
+
+
+def _invalid_write(label, result, status, *, include_hint=False):
+    print(f"{label} failed: {status}", file=sys.stderr)
+    for error in result.get("errors", []):
+        print(f"  error[{error['code']}] {error['message']}", file=sys.stderr)
+    if include_hint and result.get("hint"):
+        print(f"  hint: {result['hint']}", file=sys.stderr)
     return 1
+
+
+def _resolved(command, builder, *inputs, **options):
+    try:
+        payload = builder(*inputs, **options)
+    except ValueError as exc:
+        return _failure(f"invalid {command} request: {exc}", 2)
+    print(_json_text(payload))
+    if command == "query":
+        return 0 if payload["status"] in {"ok", "provisional_only"} else 1
+    if command == "check":
+        verdict = payload.get("verdict", payload.get("compliance_pack", {}).get("verdict"))
+        return _VERDICT_EXIT.get(verdict, 2)
+    return 0 if payload.get("ok") else 1
 
 
 def _atomic_write_json(path: str, payload: object) -> None:
     """Durably replace one JSON file without exposing a partial policy."""
-    directory = os.path.dirname(os.path.abspath(path)) or "."
-    os.makedirs(directory, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(
-        prefix=".policy-", suffix=".tmp", dir=directory, text=True)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            json.dump(payload, handle, indent=2, ensure_ascii=False)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    with _atomic_output(path, prefix=".policy-", text=True) as handle:
+        json.dump(payload, handle, indent=2, ensure_ascii=False)
+        handle.write("\n")
 
 
 def _load(paths: List[str]) -> Workspace:
@@ -166,20 +184,33 @@ def main(argv: List[str] = None) -> int:
                         version=f"memdsl {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_lint = sub.add_parser("lint", help="lint .mem files")
-    p_lint.add_argument("paths", nargs="+", help=".mem files or directories")
+    workspace = argparse.ArgumentParser(add_help=False)
+    workspace.add_argument("paths", nargs="+", help=".mem files or directories")
+    staged = argparse.ArgumentParser(add_help=False, parents=[workspace])
+    staged.add_argument("--staging", help="staging dir (default: <workspace>/.memdsl)")
+
+    def command(group, name, description, parent=workspace):
+        return group.add_parser(name, parents=[parent], help=description)
+
+    def subgroup(group, name, description, dest):
+        parser = group.add_parser(name, help=description)
+        return parser.add_subparsers(dest=dest, required=True)
+
+    def json_option(parser, help_text="JSON output"):
+        parser.add_argument("--json", action="store_true", help=help_text)
+
+    def page_options(parser, max_bytes):
+        parser.add_argument("--max-bytes", type=int, default=max_bytes,
+                            help="canonical compact UTF-8 JSON byte budget")
+        parser.add_argument("--cursor", help="opaque cursor from a prior page")
+
+    p_lint = command(sub, "lint", "lint .mem files")
     p_lint.add_argument("--strict", action="store_true",
                         help="exit non-zero on warnings too")
-    p_lint.add_argument("--json", action="store_true", help="JSON output")
 
-    p_map = sub.add_parser(
-        "map", help="compact per-module index of a workspace")
-    p_map.add_argument("paths", nargs="+", help=".mem files or directories")
-    p_map.add_argument("--json", action="store_true", help="JSON output")
+    p_map = command(sub, "map", "compact per-module index of a workspace")
 
-    p_catalog = sub.add_parser(
-        "catalog", help="bounded module/type/subject/status navigation")
-    p_catalog.add_argument("paths", nargs="+", help=".mem files or directories")
+    p_catalog = command(sub, "catalog", "bounded module/type/subject/status navigation")
     p_catalog.add_argument("--module", help="restrict to one module")
     p_catalog.add_argument(
         "--type", action="append", dest="types",
@@ -189,40 +220,41 @@ def main(argv: List[str] = None) -> int:
         "--status", action="append", dest="statuses",
         help="restrict to a lifecycle status (repeatable)")
     p_catalog.add_argument("--limit", type=int, default=CATALOG_DEFAULT_LIMIT)
-    p_catalog.add_argument(
-        "--max-bytes", type=int, default=CATALOG_DEFAULT_MAX_BYTES,
-        help="canonical compact UTF-8 JSON byte budget")
-    p_catalog.add_argument("--cursor", help="opaque cursor from a prior page")
+    page_options(p_catalog, CATALOG_DEFAULT_MAX_BYTES)
     p_catalog.add_argument("--order", choices=["asc", "desc"], default="asc")
     p_catalog.add_argument(
         "--representation", choices=["structured", "text"],
         help="payload representation (default: structured with --json, else text)")
-    p_catalog.add_argument("--json", action="store_true", help="JSON envelope output")
+    json_option(p_catalog, 'JSON envelope output')
 
-    p_query = sub.add_parser("query", help="query memory into an evidence pack")
-    p_query.add_argument("paths", nargs="+", help=".mem files or directories")
+    p_query = command(sub, "query", "query memory into an evidence pack")
     p_query.add_argument("-q", "--query", required=True, help="query text")
     p_query.add_argument("--type", "--kind", action="append", dest="kinds",
                          help="restrict to memory type (repeatable; --kind is deprecated)")
     p_query.add_argument("--subject", help="restrict to a subject symbol")
     p_query.add_argument("--limit", type=int, default=8)
     p_query.add_argument("--max-bytes", type=int, default=DEFAULT_READ_MAX_BYTES)
-    p_query.add_argument("--json", action="store_true", help="JSON output")
 
-    p_trace = sub.add_parser(
-        "trace", help="bounded deterministic relation graph traversal")
-    p_trace.add_argument("paths", nargs="+", help=".mem files or directories")
+    p_candidates = command(sub, "candidates", "suggest active memories for host review")
+    p_candidates.add_argument("-q", "--query", required=True, help="task text")
+    p_candidates.add_argument("--project", default="", help="optional project context for ranking")
+    p_candidates.add_argument("--runtime-role", default="", help="only suggest records with this runtime role")
+    p_candidates.add_argument("--candidate-id", action="append", dest="candidate_ids",
+                              help="limit the index to these declaration IDs (repeatable)")
+    p_candidates.add_argument("--limit", type=int, default=8, help="maximum candidates to return (default: 8)")
+    p_candidates.add_argument("--ranking", choices=("anchored", "bm25"), default="anchored",
+                              help="rank rare task anchors or all matching task terms (BM25)")
+    json_option(p_candidates)
+
+    p_trace = command(sub, "trace", "bounded deterministic relation graph traversal")
     p_trace.add_argument("id", help="anchor declaration id (type:name or name)")
     p_trace.add_argument(
         "--anchor", action="append", default=[],
         help="additional anchor declaration id (repeatable)")
     direction = p_trace.add_mutually_exclusive_group()
-    direction.add_argument(
-        "--outgoing", action="store_const", const="outgoing", dest="direction")
-    direction.add_argument(
-        "--incoming", action="store_const", const="incoming", dest="direction")
-    direction.add_argument(
-        "--both", action="store_const", const="both", dest="direction")
+    for traversal in ("outgoing", "incoming", "both"):
+        direction.add_argument(
+            "--" + traversal, action="store_const", const=traversal, dest="direction")
     p_trace.set_defaults(direction="outgoing")
     p_trace.add_argument(
         "--relation", action="append", dest="relations",
@@ -234,62 +266,39 @@ def main(argv: List[str] = None) -> int:
         "--max-nodes", type=int, default=TRACE_DEFAULT_MAX_NODES)
     p_trace.add_argument(
         "--max-edges", type=int, default=TRACE_DEFAULT_MAX_EDGES)
-    p_trace.add_argument(
-        "--max-bytes", type=int, default=TRACE_DEFAULT_MAX_BYTES,
-        help="canonical compact UTF-8 JSON byte budget")
-    p_trace.add_argument("--cursor", help="opaque cursor from a prior page")
+    page_options(p_trace, TRACE_DEFAULT_MAX_BYTES)
     p_trace.add_argument(
         "--include-provisional", action="store_true",
         help="include candidate/provisional nodes without granting authority")
-    p_trace.add_argument("--json", action="store_true", help="JSON envelope output")
+    json_option(p_trace, 'JSON envelope output')
 
-    p_explain = sub.add_parser("explain", help="show one declaration")
-    p_explain.add_argument("paths", nargs="+", help=".mem files or directories")
+    p_explain = command(sub, "explain", "show one declaration")
     p_explain.add_argument("id", help="declaration id (type:name or name)")
     p_explain.add_argument("--max-bytes", type=int, default=DEFAULT_READ_MAX_BYTES)
-    p_explain.add_argument("--json", action="store_true", help="JSON output")
 
-    p_types = sub.add_parser(
-        "types", help="list loaded standard and domain memory types")
-    p_types.add_argument("paths", nargs="+", help=".mem files or directories")
-    p_types.add_argument("--json", action="store_true", help="JSON output")
+    p_types = command(sub, "types", "list loaded standard and domain memory types")
 
-    p_edge = sub.add_parser(
-        "edge", help="experimental first-class explicit Edge workflow")
-    edge_sub = p_edge.add_subparsers(dest="edge_action", required=True)
+    edge_sub = subgroup(sub, "edge", "experimental first-class explicit Edge workflow", "edge_action")
 
-    def _edge_common(p: argparse.ArgumentParser) -> None:
-        p.add_argument("paths", nargs="+", help=".mem files or directories")
-        p.add_argument("--staging",
-                       help="staging dir (default: <workspace>/.memdsl)")
-
-    edge_list = edge_sub.add_parser("list", help="list compiled explicit Edges")
-    _edge_common(edge_list)
+    edge_list = command(edge_sub, "list", "list compiled explicit Edges", staged)
     edge_list.add_argument("--include-inactive", action="store_true")
     edge_list.add_argument("--relation")
-    edge_list.add_argument("--json", action="store_true")
+    json_option(edge_list, None)
 
-    edge_show = edge_sub.add_parser("show", help="show one explicit Edge")
-    _edge_common(edge_show)
+    edge_show = command(edge_sub, "show", "show one explicit Edge", staged)
     edge_show.add_argument("id", help="stable Edge id")
-    edge_show.add_argument("--json", action="store_true")
+    json_option(edge_show, None)
 
-    edge_propose = edge_sub.add_parser(
-        "propose", help="queue one explicit Edge or lifecycle event source file")
-    _edge_common(edge_propose)
+    edge_propose = command(edge_sub, "propose", "queue one explicit Edge or lifecycle event source file", staged)
     edge_propose.add_argument("--source-file", required=True)
     edge_propose.add_argument("--reason", default="")
 
-    edge_confirm = edge_sub.add_parser(
-        "confirm", help="human-confirm one pending Edge proposal")
-    _edge_common(edge_confirm)
+    edge_confirm = command(edge_sub, "confirm", "human-confirm one pending Edge proposal", staged)
     edge_confirm.add_argument("id", help="proposal id")
     edge_confirm.add_argument("--into")
 
     for action in ("dispute", "retract", "supersede"):
-        edge_transition = edge_sub.add_parser(
-            action, help=f"queue an append-only Edge {action} event")
-        _edge_common(edge_transition)
+        edge_transition = command(edge_sub, action, f"queue an append-only Edge {action} event", staged)
         edge_transition.add_argument("id", help="stable Edge id")
         edge_transition.add_argument("--evidence-source", required=True)
         edge_transition.add_argument("--evidence-quote", required=True)
@@ -299,9 +308,7 @@ def main(argv: List[str] = None) -> int:
         if action == "supersede":
             edge_transition.add_argument("--replacement", required=True)
 
-    p_check = sub.add_parser(
-        "check", help="preflight a proposed action or draft against MUST rules")
-    p_check.add_argument("paths", nargs="+", help=".mem files or directories")
+    p_check = command(sub, "check", "preflight a proposed action or draft against MUST rules")
     p_check.add_argument("-t", "--task", required=True,
                          help="task or action being attempted")
     candidate = p_check.add_mutually_exclusive_group(required=True)
@@ -314,92 +321,68 @@ def main(argv: List[str] = None) -> int:
     p_check.add_argument("--exception", action="append", default=[],
                          dest="exceptions",
                          help="assert an allowed exception (repeatable)")
-    p_check.add_argument("--json", action="store_true", help="JSON output")
+    json_option(p_check)
     p_check.add_argument("--max-bytes", type=int, default=DEFAULT_READ_MAX_BYTES)
+    p_check.add_argument("--intent-catalog", metavar="FILE",
+                         help="opt in to rule applicability using a host-authored JSON catalog")
+    p_check.add_argument("--intent-context", metavar="FILE",
+                         help="JSON task metadata (domain, action, object) for --intent-catalog")
+    p_check.add_argument("--intent-decision", metavar="FILE",
+                         help="replay a trusted host's recorded interpretation for this task and catalog")
 
-    p_review = sub.add_parser(
-        "review", help="governed review queue and policy routing")
-    rsub = p_review.add_subparsers(dest="action", required=True)
+    rsub = subgroup(sub, "review", "governed review queue and policy routing", "action")
 
-    def _review_common(p: argparse.ArgumentParser) -> None:
-        p.add_argument("paths", nargs="+", help=".mem files or directories")
-        p.add_argument("--staging",
-                       help="staging dir (default: <workspace>/.memdsl)")
-
-    r_list = rsub.add_parser("list", help="list proposals")
-    _review_common(r_list)
+    r_list = command(rsub, "list", "list proposals", staged)
     r_list.add_argument("--status", default="pending",
                         choices=["pending", "approved", "rejected", "all"])
-    r_list.add_argument("--json", action="store_true", help="JSON output")
 
-    r_show = rsub.add_parser("show", help="show one proposal with its source")
-    _review_common(r_show)
+    r_show = command(rsub, "show", "show one proposal with its source", staged)
     r_show.add_argument("id", help="proposal id")
-    r_show.add_argument("--json", action="store_true", help="JSON output")
 
-    r_approve = rsub.add_parser(
-        "approve", help="approve a proposal and merge it into a .mem file")
-    _review_common(r_approve)
+    r_approve = command(rsub, "approve", "approve a proposal and merge it into a .mem file", staged)
     r_approve.add_argument("id", help="proposal id")
     r_approve.add_argument("--into",
                            help="target .mem file (default: <workspace>/approved.mem)")
     r_approve.add_argument("--force", action="store_true",
                            help="merge even if re-validation reports errors")
 
-    r_reject = rsub.add_parser("reject", help="reject a proposal")
-    _review_common(r_reject)
+    r_reject = command(rsub, "reject", "reject a proposal", staged)
     r_reject.add_argument("id", help="proposal id")
     r_reject.add_argument("--reason", default="", help="why it was rejected")
 
-    r_policy = rsub.add_parser(
-        "policy", help="initialize, inspect, and validate review policy")
-    policy_sub = r_policy.add_subparsers(dest="policy_action", required=True)
-    rp_init = policy_sub.add_parser(
-        "init", help="write a safe disabled policy.json template")
-    _review_common(rp_init)
+    policy_sub = subgroup(rsub, "policy", "initialize, inspect, and validate review policy", "policy_action")
+    rp_init = command(policy_sub, "init", "write a safe disabled policy.json template", staged)
     rp_init.add_argument(
         "--force", action="store_true", help="replace an existing policy.json")
-    rp_show = policy_sub.add_parser("show", help="show the current review policy")
-    _review_common(rp_show)
-    rp_show.add_argument("--json", action="store_true", help="JSON output")
-    rp_validate = policy_sub.add_parser(
-        "validate", help="validate policy, registry kinds, and target boundary")
-    _review_common(rp_validate)
+    rp_show = command(policy_sub, "show", "show the current review policy", staged)
+    rp_validate = command(policy_sub, "validate", "validate policy, registry kinds, and target boundary", staged)
 
-    r_digest = rsub.add_parser(
-        "digest", help="review pending, sampled, auto-approved, and flagged writes")
-    _review_common(r_digest)
+    r_digest = command(rsub, "digest", "review pending, sampled, auto-approved, and flagged writes", staged)
     r_digest.add_argument("--since", help="inclusive ISO-8601 audit timestamp")
-    r_digest.add_argument("--json", action="store_true", help="JSON output")
 
-    r_stats = rsub.add_parser(
-        "stats", help="replay review routing and human-quality metrics")
-    _review_common(r_stats)
-    r_stats.add_argument("--json", action="store_true", help="JSON output")
+    r_stats = command(rsub, "stats", "replay review routing and human-quality metrics", staged)
 
-    r_audit = rsub.add_parser(
-        "audit", help="record human confirm/flag for a policy auto-approval")
-    _review_common(r_audit)
+    r_audit = command(rsub, "audit", "record human confirm/flag for a policy auto-approval", staged)
     r_audit.add_argument("id", help="auto-approved proposal id")
     r_audit.add_argument(
         "--verdict", required=True, choices=["confirm", "flag"])
     r_audit.add_argument("--reason", default="", help="human review reason")
-    r_audit.add_argument("--json", action="store_true", help="JSON output")
 
-    p_eval = sub.add_parser("eval", help="run reproducible evaluation suites")
-    esub = p_eval.add_subparsers(dest="eval_kind", required=True)
-    e_compliance = esub.add_parser(
-        "compliance", help="run constraint-compliance benchmark cases")
-    e_compliance.add_argument("paths", nargs="+",
-                              help=".mem files or directories")
+    esub = subgroup(sub, "eval", "run reproducible evaluation suites", "eval_kind")
+    e_compliance = command(esub, "compliance", "run constraint-compliance benchmark cases")
     e_compliance.add_argument("--cases", required=True,
                               help="JSONL compliance case file")
-    e_compliance.add_argument("--json", action="store_true", help="JSON output")
+
+    for reader in (p_lint, p_map, p_query, p_explain, p_types, r_list, r_show,
+                   rp_show, r_digest, r_stats, r_audit, e_compliance):
+        json_option(reader)
 
     args = parser.parse_args(argv)
+    if args.command == "review":
+        return _review(args)
+    ws = _load(args.paths)
 
     if args.command == "lint":
-        ws = _load(args.paths)
         diags = lint(ws)
         errors = sum(1 for d in diags if d.severity == "error")
         warnings = sum(1 for d in diags if d.severity == "warning")
@@ -417,38 +400,23 @@ def main(argv: List[str] = None) -> int:
                 "declarations": len(ws.declarations),
                 "errors": errors,
                 "warnings": warnings,
-                "diagnostics": [
-                    {
-                        "code": d.code,
-                        "severity": d.severity,
-                        "message": d.message,
-                        "file": d.file,
-                        "line": d.line,
-                        "decl_id": d.decl_id,
-                    }
-                    for d in diags
-                ],
+                "diagnostics": [d.as_dict() for d in diags],
             }
             if ws.explicit_edges_enabled:
                 payload["explicit_edges"] = len(ws.explicit_edges)
                 payload["edge_events"] = len(ws.edge_events)
-            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            print(_json_text(payload))
             return 1 if failed else 0
         for d in diags:
             print(d.render())
+        counts = [f"{len(ws.declarations)} declarations"]
         if ws.explicit_edges_enabled:
-            print(
-                f"\n{len(ws.declarations)} declarations, "
-                f"{len(ws.explicit_edges)} explicit Edge(s), "
-                f"{len(ws.edge_events)} Edge event(s), "
-                f"{errors} error(s), {warnings} warning(s)")
-        else:
-            print(f"\n{len(ws.declarations)} declarations, "
-                  f"{errors} error(s), {warnings} warning(s)")
+            counts.extend((f"{len(ws.explicit_edges)} explicit Edge(s)", f"{len(ws.edge_events)} Edge event(s)"))
+        counts.extend((f"{errors} error(s)", f"{warnings} warning(s)"))
+        print("\n" + ", ".join(counts))
         return 1 if failed else 0
 
     if args.command == "map":
-        ws = _load(args.paths)
         compiled = compile_workspace(ws, paths=args.paths)
         view = resolve_view(compiled)
         if view.enforcement_active:
@@ -460,166 +428,77 @@ def main(argv: List[str] = None) -> int:
                     "Use memdsl catalog/query/trace/explain for quarantine-aware reads."
                 ],
             }
-            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            print(_json_text(payload))
             return 2
         map_data = build_memory_map(compiled)
         if args.json:
-            print(json.dumps(
-                {"schema_version": "memdsl.map.v1", **map_data},
-                indent=2, ensure_ascii=False))
+            print(_json_text({"schema_version": "memdsl.map.v1", **map_data}))
         else:
             print(render_memory_map_text(map_data))
         return 0
 
-    if args.command == "catalog":
-        ws = _load(args.paths)
+    if args.command in {"catalog", "trace"}:
         compiled = compile_workspace(ws, paths=args.paths)
         view = resolve_view(compiled)
-        catalog_schema = (
-            "memdsl.catalog.v2" if view.enforcement_active
-            else "memdsl.catalog.v1")
-        representation = args.representation or (
-            "structured" if args.json else "text")
+        version = "v2" if view.enforcement_active else "v1"
+        schema = f"memdsl.{args.command}.{version}"
         try:
-            payload = build_memory_catalog(
-                view if view.enforcement_active else compiled,
-                module=args.module,
-                types=args.types,
-                subject=args.subject,
-                statuses=args.statuses,
-                limit=args.limit,
-                max_bytes=args.max_bytes,
-                cursor=args.cursor,
-                order=args.order,
-                representation=representation,
-            )
-        except CatalogCursorError as exc:
-            error = {
-                "schema_version": catalog_schema,
-                "status": exc.code,
-                "error": exc.code,
-                "details": [str(exc)],
-            }
-            if args.json:
-                print(json.dumps(error, indent=2, ensure_ascii=False))
-            else:
-                print(str(exc), file=sys.stderr)
-            return 1
+            payload, representation = _navigation_page(
+                args, view if view.enforcement_active else compiled)
+        except (CatalogCursorError, TraceCursorError, TraceAnchorError) as exc:
+            return _request_error(args, exc.code, exc, str(exc), schema=schema)
         except ValueError as exc:
-            if args.json:
-                print(json.dumps({
-                    "schema_version": catalog_schema,
-                    "status": "invalid",
-                    "error": "invalid_catalog_request",
-                    "details": [str(exc)],
-                }, indent=2, ensure_ascii=False))
-            else:
-                print(f"invalid catalog request: {exc}", file=sys.stderr)
-            return 2
+            return _request_error(args, "invalid", exc, f"invalid {args.command} request: {exc}",
+                                  error=f"invalid_{args.command}_request", schema=schema, code=2)
         if args.json or representation == "structured":
-            print(json.dumps(payload, indent=2, ensure_ascii=False))
-        else:
+            print(_json_text(payload))
+        elif args.command == "catalog":
             print(payload["rendered_text"])
+        else:
+            print(render_trace_text(payload))
+        if args.command == "trace" and not payload.get("ok", True):
+            return 1
+        return 0
+
+    if args.command == "candidates":
+        from memdsl.candidates import CandidateIndex
+
+        view = resolve_view(compile_workspace(ws, paths=args.paths))
+        schema = "memdsl.candidates.v1"
+        if view.blocked:
+            return _request_error(args, "compiler_error", view.status, "workspace view is blocked", schema=schema, code=2)
+        try:
+            hits = CandidateIndex(view, candidate_ids=args.candidate_ids).suggest(args.query, view=view, project=args.project,
+                                               limit=args.limit, ranking=args.ranking, runtime_role=args.runtime_role)
+        except ValueError as exc:
+            return _request_error(args, "invalid", exc, str(exc), schema=schema, code=2)
+        if args.json:
+            print(_json_text({"schema_version": schema, "view_id": view.view_id, "candidates": hits}))
+        else:
+            for hit in hits:
+                print(f"{hit['score']:.3f}  {hit['id']}")
+            if not hits:
+                print("No matching candidates.")
         return 0
 
     if args.command == "query":
-        ws = _load(args.paths)
-        compiled = compile_workspace(ws, paths=args.paths)
-        view = resolve_view(compiled)
-        if view.enforcement_active:
-            try:
-                payload = build_resolved_query(
-                    view,
-                    args.query,
-                    kinds=args.kinds,
-                    subject=args.subject,
-                    limit=args.limit,
-                    max_bytes=args.max_bytes,
-                )
-            except ValueError as exc:
-                print(f"invalid query request: {exc}", file=sys.stderr)
-                return 2
-            print(json.dumps(payload, indent=2, ensure_ascii=False))
-            return 0 if payload["status"] in {"ok", "provisional_only"} else 1
-        pack = build_evidence_pack(ws, args.query, kinds=args.kinds,
-                                   subject=args.subject, limit=args.limit)
+        if ws.enforcement_mode in {"quarantine", "strict"}:
+            view = resolve_view(compile_workspace(ws, paths=args.paths))
+            return _resolved("query", build_resolved_query, view, args.query,
+                             **_options(args, "kinds", "subject", "limit", "max_bytes"))
+        pack = build_evidence_pack(ws, args.query, **_options(args, "kinds", "subject", "limit"))
         print(pack.render_json() if args.json else pack.render_text())
         return 0
 
-    if args.command == "trace":
-        ws = _load(args.paths)
-        compiled = compile_workspace(ws, paths=args.paths)
-        view = resolve_view(compiled)
-        trace_schema = (
-            "memdsl.trace.v2" if view.enforcement_active
-            else "memdsl.trace.v1")
-        try:
-            payload = trace_memory(
-                view if view.enforcement_active else compiled,
-                [args.id] + list(args.anchor or []),
-                direction=args.direction,
-                relations=args.relations,
-                max_depth=args.depth,
-                max_nodes=args.max_nodes,
-                max_edges=args.max_edges,
-                max_bytes=args.max_bytes,
-                cursor=args.cursor,
-                include_provisional=args.include_provisional,
-            )
-        except TraceCursorError as exc:
-            error = {
-                "schema_version": trace_schema,
-                "status": exc.code,
-                "error": exc.code,
-                "details": [str(exc)],
-            }
-            if args.json:
-                print(json.dumps(error, indent=2, ensure_ascii=False))
-            else:
-                print(str(exc), file=sys.stderr)
-            return 1
-        except TraceAnchorError as exc:
-            error = {
-                "schema_version": trace_schema,
-                "status": exc.code,
-                "error": exc.code,
-                "details": [str(exc)],
-            }
-            if args.json:
-                print(json.dumps(error, indent=2, ensure_ascii=False))
-            else:
-                print(str(exc), file=sys.stderr)
-            return 1
-        except ValueError as exc:
-            if args.json:
-                print(json.dumps({
-                    "schema_version": trace_schema,
-                    "status": "invalid",
-                    "error": "invalid_trace_request",
-                    "details": [str(exc)],
-                }, indent=2, ensure_ascii=False))
-            else:
-                print(f"invalid trace request: {exc}", file=sys.stderr)
-            return 2
-        print(json.dumps(payload, indent=2, ensure_ascii=False)
-              if args.json else render_trace_text(payload))
-        return 0 if payload.get("ok", True) else 1
-
     if args.command == "edge":
-        ws = _load(args.paths)
         compiled = compile_workspace(ws, paths=args.paths)
         if args.edge_action == "list":
             try:
-                payload = build_explicit_edge_catalog(
-                    compiled,
-                    include_inactive=args.include_inactive,
-                    relation=args.relation,
-                )
+                payload = build_explicit_edge_catalog(compiled, **_options(args, "include_inactive", "relation"))
             except ValueError as exc:
-                print(f"invalid edge request: {exc}", file=sys.stderr)
-                return 2
+                return _failure(f"invalid edge request: {exc}", 2)
             if args.json:
-                print(json.dumps(payload, indent=2, ensure_ascii=False))
+                print(_json_text(payload))
             else:
                 for edge in payload["edges"]:
                     print(
@@ -630,7 +509,7 @@ def main(argv: List[str] = None) -> int:
         if args.edge_action == "show":
             payload = explain_explicit_edge(compiled, args.id)
             if args.json:
-                print(json.dumps(payload, indent=2, ensure_ascii=False))
+                print(_json_text(payload))
             elif payload.get("ok"):
                 edge = payload["edge"]
                 print(
@@ -657,81 +536,53 @@ def main(argv: List[str] = None) -> int:
                     context=None,
                     write_auto_granted=False,
                 )
-            except (OSError, PolicyError, AuditLogError) as exc:
-                print(f"edge propose failed: {exc}", file=sys.stderr)
-                return 1
+            except (OSError, PolicyError, AuditLogError, SchemaError) as exc:
+                return _failure(f"edge propose failed: {exc}")
             if not result.get("ok"):
-                print("edge propose failed: invalid", file=sys.stderr)
-                for error in result.get("errors", []):
-                    print(f"  error[{error['code']}] {error['message']}", file=sys.stderr)
-                return 1
+                return _invalid_write("edge propose", result, "invalid")
+
             print(
                 f"queued {result['proposal_id']}: {result['declaration_id']} "
                 f"({result.get('reason_codes', ['human_review_required'])[0]})")
             return 0
         if args.edge_action == "confirm":
-            into = args.into
-            if not into:
-                first = os.path.abspath(args.paths[0])
-                base = first if os.path.isdir(first) else os.path.dirname(first)
-                into = os.path.join(base, "edges.mem")
-            result = confirm_edge_proposal(store, args.id, ws, into)
+            try:
+                result = confirm_edge_proposal(store, args.id, ws, _merge_target(args, "edges.mem"))
+            except SchemaError as exc:
+                return _failure(f"edge confirm failed: {exc}")
             if not result.get("ok"):
-                print(f"edge confirm failed: {result.get('status')}", file=sys.stderr)
-                return 1
+                return _failure(f"edge confirm failed: {result.get('status')}")
             print(
                 f"confirmed {result['proposal_id']}: {result['declaration_id']} "
                 f"-> {result['merged_into']}")
             return 0
         if args.edge_action in {"dispute", "retract", "supersede"}:
-            result = propose_edge_transition(
-                store,
-                args.paths,
-                args.id,
-                args.edge_action,
-                evidence_source=args.evidence_source,
-                evidence_quote=args.evidence_quote,
-                reason=args.reason,
-                client="memdsl-cli",
-                event_id=args.event_id,
-                event_at=args.event_at,
-                replacement=getattr(args, "replacement", ""),
-            )
+            try:
+                result = propose_edge_transition(
+                    store, args.paths, args.id, args.edge_action, client="memdsl-cli",
+                    replacement=getattr(args, "replacement", ""),
+                    **_options(args, "evidence_source", "evidence_quote", "reason", "event_id", "event_at"),
+                )
+            except SchemaError as exc:
+                return _failure(f"edge {args.edge_action} failed: {exc}")
             if not result.get("ok"):
-                print(f"edge {args.edge_action} failed: invalid", file=sys.stderr)
-                for error in result.get("errors", []):
-                    print(f"  error[{error['code']}] {error['message']}", file=sys.stderr)
-                return 1
+                return _invalid_write(f"edge {args.edge_action}", result, "invalid")
             print(
                 f"queued {args.edge_action} {result['proposal_id']}: "
                 f"{result['declaration_id']}")
             return 0
 
     if args.command == "explain":
-        ws = _load(args.paths)
         compiled = compile_workspace(ws, paths=args.paths)
         view = resolve_view(compiled)
         if view.enforcement_active:
-            try:
-                payload = build_resolved_explain(
-                    view, args.id, max_bytes=args.max_bytes)
-            except ValueError as exc:
-                print(f"invalid explain request: {exc}", file=sys.stderr)
-                return 2
-            print(json.dumps(payload, indent=2, ensure_ascii=False))
-            return 0 if payload.get("ok") else 1
-        if args.json:
-            service_payload = {
-                "schema_version": "memdsl.explain.v1",
-                "rendered_text": explain(compiled, args.id),
-            }
-            print(json.dumps(service_payload, indent=2, ensure_ascii=False))
-        else:
-            print(explain(compiled, args.id))
+            return _resolved("explain", build_resolved_explain, view, args.id, max_bytes=args.max_bytes)
+        rendered = explain(compiled, args.id)
+        print(_json_text({"schema_version": "memdsl.explain.v1", "rendered_text": rendered})
+              if args.json else rendered)
         return 0
 
     if args.command == "types":
-        ws = _load(args.paths)
         items = [descriptor.as_dict() for descriptor in ws.registry.descriptors()]
         if args.json:
             payload = {
@@ -746,7 +597,7 @@ def main(argv: List[str] = None) -> int:
                     descriptor.as_dict()
                     for descriptor in ws.registry.edge_relation_descriptors()
                 ]
-            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            print(_json_text(payload))
         else:
             for item in items:
                 required = ",".join(item["required_fields"]) or "-"
@@ -763,66 +614,95 @@ def main(argv: List[str] = None) -> int:
         return 0
 
     if args.command == "check":
-        ws = _load(args.paths)
         candidate_text = args.candidate
         if args.candidate_file:
             try:
                 with open(args.candidate_file, "r", encoding="utf-8") as handle:
                     candidate_text = handle.read()
-            except OSError as exc:
-                print(f"cannot read candidate: {exc}", file=sys.stderr)
-                return 2
+            except (OSError, UnicodeError) as exc:
+                return _failure(f"cannot read candidate: {exc}", 2)
         if not str(args.task or "").strip() or not str(candidate_text or "").strip():
-            print("task and candidate must both be non-empty", file=sys.stderr)
-            return 2
+            return _failure("task and candidate must both be non-empty", 2)
         compiled = compile_workspace(ws, paths=args.paths)
         view = resolve_view(compiled)
+        if args.intent_catalog or args.intent_context or args.intent_decision:
+            return _check_with_intent(args, view, candidate_text)
+        criteria = _options(args, "subject", "scope", "exceptions")
         if view.enforcement_active:
-            try:
-                payload = build_resolved_check(
-                    view,
-                    args.task,
-                    candidate_text,
-                    subject=args.subject,
-                    scope=args.scope,
-                    exceptions=args.exceptions,
-                    max_bytes=args.max_bytes,
-                )
-            except ValueError as exc:
-                print(f"invalid check request: {exc}", file=sys.stderr)
-                return 2
-            print(json.dumps(payload, indent=2, ensure_ascii=False))
-            verdict = payload.get(
-                "verdict",
-                payload.get("compliance_pack", {}).get("verdict", "needs_review"),
-            )
-            return {"allow": 0, "block": 1, "needs_review": 2}.get(
-                verdict, 2)
-        pack = check_compliance(
-            compiled, args.task, candidate_text,
-            subject=args.subject,
-            scope=args.scope,
-            exceptions=args.exceptions,
-        )
+            return _resolved("check", build_resolved_check, view, args.task, candidate_text,
+                             max_bytes=args.max_bytes, **criteria)
+        pack = check_compliance(compiled, args.task, candidate_text, **criteria)
         print(pack.render_json() if args.json else pack.render_text())
-        return {"allow": 0, "block": 1, "needs_review": 2}[pack.verdict]
-
-    if args.command == "review":
-        return _review(args)
+        return _VERDICT_EXIT[pack.verdict]
 
     if args.command == "eval" and args.eval_kind == "compliance":
-        ws = _load(args.paths)
         try:
             cases = load_cases(args.cases)
         except (OSError, ValueError) as exc:
-            print(f"cannot load compliance cases: {exc}", file=sys.stderr)
-            return 2
+            return _failure(f"cannot load compliance cases: {exc}", 2)
         report = run_compliance_benchmark(ws, cases)
-        print(json.dumps(report, indent=2, ensure_ascii=False)
+        print(_json_text(report)
               if args.json else render_benchmark_text(report))
         return 0 if report["status"] == "passed" else 1
 
     return 2
+
+
+def _check_with_intent(args, view, candidate_text: str) -> int:
+    from memdsl.applicability import TaskIntent, check_applicability, replay_intent
+    from memdsl.serving import _validated_bytes
+
+    try:
+        if not args.intent_catalog:
+            option = "--intent-decision" if args.intent_decision else "--intent-context"
+            raise ValueError(f"{option} requires --intent-catalog")
+        byte_limit = _validated_bytes(args.max_bytes)
+        catalog = json.loads(Path(args.intent_catalog).read_text(encoding="utf-8"))
+        context = (json.loads(Path(args.intent_context).read_text(encoding="utf-8"))
+                   if args.intent_context else {})
+        if not isinstance(context, dict) or set(context) - {"domain", "action", "object"}:
+            raise ValueError("context must be an object with domain, action or object fields")
+        if any(not isinstance(value, str) for value in context.values()):
+            raise ValueError("context values must be strings")
+        intent = TaskIntent(**context,
+                            scopes=(args.scope,) if args.scope else (),
+                            subjects=(args.subject,) if args.subject else ())
+        if args.intent_decision:
+            record = json.loads(Path(args.intent_decision).read_text(encoding="utf-8"))
+            intent = replay_intent(view, args.task, catalog=catalog, observations=intent, record=record)
+        result = check_applicability(view, args.task, candidate_text, intent=intent,
+                                     catalog=catalog, exceptions=args.exceptions)
+        if args.json:
+            output = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+        else:
+            output = "\n".join([
+                "VERDICT " + result["verdict"].upper(),
+                "INTENT " + " ".join([result["intent_status"], *result["intent_ids"]]),
+                "RULES " + " ".join(result["selected_ids"]),
+            ])
+        if len((output + "\n").replace("\n", os.linesep).encode("utf-8")) > byte_limit:
+            raise ValueError("applicability result exceeds --max-bytes")
+    except (OSError, ValueError) as exc:
+        return _failure(f"invalid applicability request: {exc}", 2)
+    print(output)
+    return _VERDICT_EXIT[result["verdict"]]
+
+
+def _navigation_page(args, source) -> tuple:
+    if args.command == "catalog":
+        representation = args.representation or (
+            "structured" if args.json else "text")
+        payload = build_memory_catalog(
+            source, representation=representation,
+            **_options(args, "module", "types", "subject", "statuses", "limit", "max_bytes", "cursor", "order"),
+        )
+        return payload, representation
+
+    payload = trace_memory(
+        source, [args.id] + list(args.anchor or []), max_depth=args.depth,
+        **_options(args, "direction", "relations", "max_nodes", "max_edges", "max_bytes", "cursor", "include_provisional"),
+    )
+    return payload, None
 
 
 def _review(args: argparse.Namespace) -> int:
@@ -832,11 +712,7 @@ def _review(args: argparse.Namespace) -> int:
         policy_path = os.path.join(store.staging_dir, POLICY_FILENAME)
         if args.policy_action == "init":
             if os.path.exists(policy_path) and not args.force:
-                print(
-                    f"policy already exists: {policy_path} (use --force to replace)",
-                    file=sys.stderr,
-                )
-                return 1
+                return _failure(f"policy already exists: {policy_path} (use --force to replace)")
             # Construct first so a programming error cannot write an invalid
             # template. The file is intentionally plain JSON with no comments.
             ReviewPolicy.from_dict(DEFAULT_REVIEW_POLICY)
@@ -854,15 +730,11 @@ def _review(args: argparse.Namespace) -> int:
             ws = _load(args.paths)
             policy = load_policy(store.staging_dir, registry=ws.registry)
             if policy is None:
-                print(
-                    f"no policy at {policy_path}; all proposals require human review",
-                    file=sys.stderr,
-                )
-                return 1 if args.policy_action == "validate" else 0
+                return _failure(f"no policy at {policy_path}; all proposals require human review",
+                                1 if args.policy_action == "validate" else 0)
             target = store.validate_policy_target(policy, args.paths)
         except (PolicyError, OSError, ValueError) as exc:
-            print(f"policy invalid: {exc}", file=sys.stderr)
-            return 1
+            return _failure(f"policy invalid: {exc}")
 
         disabled_reasons = []
         if policy.max_auto_approve_per_day == 0:
@@ -879,10 +751,7 @@ def _review(args: argparse.Namespace) -> int:
             "automation_disabled_reasons": disabled_reasons,
         }
         if args.policy_action == "show":
-            if args.json:
-                print(json.dumps(payload, indent=2, ensure_ascii=False))
-            else:
-                print(_render_policy(payload))
+            print(_json_text(payload) if args.json else _render_policy(payload))
             return 0
         print(f"policy valid: {policy_path}")
         print(f"source_hash: {policy.source_hash}")
@@ -891,76 +760,49 @@ def _review(args: argparse.Namespace) -> int:
             print("automation disabled: " + ", ".join(disabled_reasons))
         return 0
 
-    if args.action in ("digest", "stats", "audit"):
+    if args.action == "show":
+        proposal = store.get(args.id)
+        if proposal is None:
+            return _request_error(args, "not_found", args.id, f"proposal '{args.id}' not found",
+                                  error="proposal_not_found")
+    if args.action in ("list", "show", "digest", "stats", "audit"):
         try:
             entries = store.audit_entries(strict=True)
+            if args.action in ("list", "show"):
+                metadata = proposal_review_metadata(entries)
         except AuditLogError as exc:
-            return _audit_invalid(args, _REVIEW_SCHEMAS[args.action], exc)
+            return _request_error(args, "audit_invalid", exc, f"audit invalid: {exc}")
 
-        if args.action == "digest":
-            try:
-                report = review_digest(entries, since=args.since)
-            except (TypeError, ValueError) as exc:
-                print(f"cannot build digest: {exc}", file=sys.stderr)
-                return 1
-            if args.json:
-                print(json.dumps(report, indent=2, ensure_ascii=False))
-            else:
-                print(_render_review_digest(report))
-            if args.since is None:
-                try:
-                    store.record_audit(
-                        "digest",
-                        cursor_source=report["cursor_source"],
-                        since=report["since"],
-                        through=report["through"],
-                        counts=report["counts"],
-                    )
-                except (AuditLogError, ValueError) as exc:
-                    print(f"cannot record digest cursor: {exc}", file=sys.stderr)
-                    return 1
-            return 0
-
-        if args.action == "stats":
-            try:
-                report = review_stats(entries)
-            except (TypeError, ValueError) as exc:
-                print(f"cannot replay review stats: {exc}", file=sys.stderr)
-                return 1
-            if args.json:
-                print(json.dumps(report, indent=2, ensure_ascii=False))
-            else:
-                print(_render_review_stats(report))
-            return 0
-
+    if args.action in ("digest", "stats"):
+        digest = args.action == "digest"
         try:
-            result = record_post_review(
-                store,
-                args.id,
-                verdict=args.verdict,
-                reason=args.reason,
-            )
+            report = review_digest(entries, since=args.since) if digest else review_stats(entries)
+        except (TypeError, ValueError) as exc:
+            what = "build digest" if digest else "replay review stats"
+            return _failure(f"cannot {what}: {exc}")
+        render = _render_review_digest if digest else _render_review_stats
+        print(_json_text(report) if args.json else render(report))
+        if digest and args.since is None:
+            try:
+                store.record_audit("digest", **{key: report[key] for key in (
+                    "cursor_source", "since", "through", "counts")})
+            except (AuditLogError, ValueError) as exc:
+                return _failure(f"cannot record digest cursor: {exc}")
+        return 0
+
+    if args.action == "audit":
+        try:
+            result = record_post_review(store, args.id, **_options(args, "verdict", "reason"))
         except (AuditLogError, TypeError, ValueError) as exc:
-            if args.json:
-                print(json.dumps({
-                    "schema_version": _REVIEW_SCHEMAS["audit"],
-                    "ok": False,
-                    "status": "post_review_failed",
-                    "error": "post_review_failed",
-                    "details": [str(exc)],
-                }, indent=2, ensure_ascii=False))
-            else:
-                print(f"post-review failed: {exc}", file=sys.stderr)
-            return 1
+            return _request_error(args, "post_review_failed", exc, f"post-review failed: {exc}")
         if args.json:
-            print(json.dumps({
-                "schema_version": _REVIEW_SCHEMAS["audit"],
+            print(_json_text({
+                "schema_version": "memdsl.review.audit.v1",
                 **result,
-            }, indent=2, ensure_ascii=False))
+            }))
             return 0 if result["ok"] else 1
         if not result["ok"]:
-            print(f"post-review failed: {result['status']}", file=sys.stderr)
-            return 1
+            return _failure(f"post-review failed: {result['status']}")
         print(
             f"recorded {result['verdict']} for {result['proposal_id']} "
             f"(assessment {result['assessment_hash']})"
@@ -970,14 +812,10 @@ def _review(args: argparse.Namespace) -> int:
         return 0
 
     if args.action == "list":
-        try:
-            metadata = proposal_review_metadata(store.audit_entries(strict=True))
-        except AuditLogError as exc:
-            return _audit_invalid(args, _REVIEW_SCHEMAS["list"], exc)
         proposals = store.list(status=args.status)
         if args.json:
-            print(json.dumps({
-                "schema_version": _REVIEW_SCHEMAS["list"],
+            print(_json_text({
+                "schema_version": "memdsl.review.list.v1",
                 "ok": True,
                 "status": "ok",
                 "filter": args.status,
@@ -987,7 +825,7 @@ def _review(args: argparse.Namespace) -> int:
                     _review_summary(p, metadata.get(p.id, {}))
                     for p in proposals
                 ],
-            }, indent=2, ensure_ascii=False))
+            }))
             return 0
         if not proposals:
             print(f"no {args.status} proposals in {store.proposals_dir}")
@@ -1009,39 +847,21 @@ def _review(args: argparse.Namespace) -> int:
         return 0
 
     if args.action == "show":
-        p = store.get(args.id)
-        if p is None:
-            if args.json:
-                print(json.dumps({
-                    "schema_version": _REVIEW_SCHEMAS["show"],
-                    "ok": False,
-                    "status": "not_found",
-                    "error": "proposal_not_found",
-                    "details": [args.id],
-                }, indent=2, ensure_ascii=False))
-            else:
-                print(f"proposal '{args.id}' not found", file=sys.stderr)
-            return 1
-        try:
-            review = proposal_review_metadata(
-                store.audit_entries(strict=True)).get(p.id, {})
-        except AuditLogError as exc:
-            return _audit_invalid(args, _REVIEW_SCHEMAS["show"], exc)
+        p = proposal
+        review = metadata.get(p.id, {})
         if args.json:
-            print(json.dumps({
-                "schema_version": _REVIEW_SCHEMAS["show"],
+            print(_json_text({
+                "schema_version": "memdsl.review.show.v1",
                 "ok": True,
                 "status": "ok",
                 "proposal": _review_summary(p, review),
                 "source": p.source,
-            }, indent=2, ensure_ascii=False))
+            }))
             return 0
         for key, value in p.summary().items():
             if value:
                 print(f"{key}: {value}")
-        for key in (
-                "route", "rule", "assessment_hash", "content_hash",
-                "post_review_verdict", "post_review_reason"):
+        for key in _REVIEW_FIELDS:
             if review.get(key):
                 print(f"{key}: {review[key]}")
         print("\n" + p.source.rstrip())
@@ -1049,19 +869,9 @@ def _review(args: argparse.Namespace) -> int:
 
     if args.action == "approve":
         ws = _load(args.paths)
-        into = args.into
-        if not into:
-            first = os.path.abspath(args.paths[0])
-            base = first if os.path.isdir(first) else os.path.dirname(first)
-            into = os.path.join(base, "approved.mem")
-        result = store.approve(args.id, ws, into, force=args.force)
+        result = store.approve(args.id, ws, _merge_target(args, "approved.mem"), force=args.force)
         if not result["ok"]:
-            print(f"approve failed: {result['status']}", file=sys.stderr)
-            for e in result.get("errors", []):
-                print(f"  error[{e['code']}] {e['message']}", file=sys.stderr)
-            if result.get("hint"):
-                print(f"  hint: {result['hint']}", file=sys.stderr)
-            return 1
+            return _invalid_write("approve", result, result["status"], include_hint=True)
         print(f"approved {result['proposal_id']}: {result['declaration_id']} "
               f"-> {result['merged_into']}")
         for w in result.get("warnings", []):
@@ -1071,8 +881,7 @@ def _review(args: argparse.Namespace) -> int:
     if args.action == "reject":
         result = store.reject(args.id, reason=args.reason)
         if not result["ok"]:
-            print(f"reject failed: {result['status']}", file=sys.stderr)
-            return 1
+            return _failure(f"reject failed: {result['status']}")
         print(f"rejected {result['proposal_id']}")
         return 0
 

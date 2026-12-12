@@ -30,12 +30,15 @@ import tempfile
 import time
 import uuid
 from contextlib import contextmanager
+from functools import partial
 from dataclasses import dataclass, field
 from typing import Callable, List, Mapping, Optional, Sequence
 
+from memdsl._wire import digest_json as _digest_json
+from memdsl._source_paths import SourceBindings, path_label as _fingerprint_label, source_directories
 from memdsl.linter import lint
 from memdsl.model import ReviewableSource, Workspace
-from memdsl.parser import ParseError, parse_text
+from memdsl.parser import ParseError, _document_items, _source_form, parse_text
 from memdsl.policy import (
     EvidenceVerification,
     PolicyError,
@@ -43,6 +46,9 @@ from memdsl.policy import (
     ReviewPolicy,
     RoutingAssessment,
     RoutingDecision,
+    _canonical_json,
+    _contained,
+    _input_snapshot,
     declaration_content_hash,
     requires_human_edge_review,
     verify_workspace_file_quote,
@@ -70,6 +76,7 @@ EvidenceVerifier = Callable[
 ]
 
 HEADER_END = "# ---"
+_PROPOSAL_DETAILS = ("client", "reason", "decided_at", "merged_into", "reject_reason", "routed")
 
 
 class AuditLogError(ValueError):
@@ -105,38 +112,15 @@ class Proposal:
     merged_into: str = ""
     reject_reason: str = ""
     routed: str = ""
+    _pending_approval: Optional[dict] = field(default=None, repr=False, compare=False)
 
     def summary(self) -> dict:
-        head = ""
-        try:
-            doc = parse_text(self.source, file=PROPOSAL_FILE_MARKER)
-            items = (
-                list(doc.declarations)
-                + list(doc.explicit_edges)
-                + list(doc.edge_events)
-            )
-            if items:
-                item = items[0]
-                head = (
-                    f"relation_edge:{item.name}"
-                    if item.kind in {"relation_edge", "explicit_edge"}
-                    else f"relation_edge_event:{item.name}"
-                    if item.kind in {"relation_edge_event", "explicit_edge_event"}
-                    else f"{item.kind}:{item.name}"
-                )
-        except ParseError:
-            head = "(unparseable)"
         return {
             "id": self.id,
             "status": self.status,
-            "declaration": head,
+            "declaration": _declaration_id(self.source, unparseable="(unparseable)"),
             "created_at": self.created_at,
-            "client": self.client,
-            "reason": self.reason,
-            "decided_at": self.decided_at,
-            "merged_into": self.merged_into,
-            "reject_reason": self.reject_reason,
-            "routed": self.routed,
+            **{name: getattr(self, name) for name in _PROPOSAL_DETAILS},
         }
 
 
@@ -186,12 +170,7 @@ class ReviewStore:
             first = paths[0]
             root = first if os.path.isdir(first) else os.path.dirname(first)
             root_real = os.path.realpath(root)
-            try:
-                contained = os.path.commonpath(
-                    [target_real, root_real]) == root_real
-            except ValueError:
-                contained = False
-            if not contained:
+            if not _contained(target_real, root_real):
                 raise PolicyError(
                     "auto_merge_into resolves outside the workspace root")
             relative_parts = os.path.relpath(
@@ -200,12 +179,7 @@ class ReviewStore:
                 raise PolicyError(
                     "auto_merge_into must not target a .memdsl internal directory")
         staging_real = os.path.realpath(self.staging_dir)
-        try:
-            inside_staging = os.path.commonpath(
-                [target_real, staging_real]) == staging_real
-        except ValueError:
-            inside_staging = False
-        if inside_staging:
+        if _contained(target_real, staging_real):
             raise PolicyError(
                 "auto_merge_into must not target memdsl staging or internal state")
         if os.path.isdir(target):
@@ -235,11 +209,7 @@ class ReviewStore:
             doc = parse_text(text, file=PROPOSAL_FILE_MARKER)
         except ParseError as exc:
             return ValidationResult(False, errors=[_diag("parse_error", str(exc))])
-        source_items = (
-            list(doc.declarations)
-            + list(doc.explicit_edges)
-            + list(doc.edge_events)
-        )
+        source_items = _document_items(doc)
         if len(source_items) != 1:
             return ValidationResult(False, errors=[_diag(
                 "single_declaration_required",
@@ -247,41 +217,8 @@ class ReviewStore:
                 f"item, got {len(source_items)}",
             )])
 
-        merged = Workspace(
-            declarations=list(ws.declarations),
-            explicit_edges=list(ws.explicit_edges),
-            edge_events=list(ws.edge_events),
-            files=list(ws.files),
-            registry=ws.registry,
-            documents=list(ws.documents),
-            schema_version=ws.schema_version,
-            linking_visibility=ws.linking_visibility,
-            enforcement_mode=ws.enforcement_mode,
-            explicit_edges_enabled=ws.explicit_edges_enabled,
-        )
-        merged.add_document(doc)
-        item = (
-            merged.declarations[-1]
-            if doc.declarations else
-            merged.explicit_edges[-1]
-            if doc.explicit_edges else
-            merged.edge_events[-1]
-        )
+        return _validate_review_document(ws, doc, source_items[0].kind)
 
-        errors: List[dict] = []
-        warnings: List[dict] = []
-        for d in lint(merged):
-            if d.file != PROPOSAL_FILE_MARKER:
-                continue  # pre-existing workspace diagnostics are not the proposal's fault
-            entry = {"code": d.code, "severity": d.severity, "message": d.message, "line": d.line}
-            (errors if d.severity == "error" else warnings).append(entry)
-        return ValidationResult(
-            not errors,
-            errors=errors,
-            warnings=warnings,
-            declaration_id=item.id,
-            declaration=item,
-        )
 
     def validate_for_target(
         self, ws: Workspace, source: str, target_path: str,
@@ -316,48 +253,8 @@ class ReviewStore:
                 "dedicated Edge files may contain module/use plus explicit Edge "
                 "records/events, not ordinary declarations",
             )])
-        merged = Workspace(
-            declarations=[item for item in ws.declarations
-                          if os.path.abspath(item.file) != os.path.abspath(target_path)],
-            explicit_edges=[item for item in ws.explicit_edges
-                            if os.path.abspath(item.file) != os.path.abspath(target_path)],
-            edge_events=[item for item in ws.edge_events
-                         if os.path.abspath(item.file) != os.path.abspath(target_path)],
-            files=[path for path in ws.files
-                   if os.path.abspath(path) != os.path.abspath(target_path)],
-            registry=ws.registry,
-            documents=[item for item in ws.documents
-                       if os.path.abspath(item.file) != os.path.abspath(target_path)],
-            schema_version=ws.schema_version,
-            linking_visibility=ws.linking_visibility,
-            enforcement_mode=ws.enforcement_mode,
-            explicit_edges_enabled=ws.explicit_edges_enabled,
-        )
-        merged.add_document(document)
-        item = (
-            merged.explicit_edges[-1]
-            if preliminary.declaration.kind == "relation_edge"
-            else merged.edge_events[-1]
-        )
-        errors: List[dict] = []
-        warnings: List[dict] = []
-        for diagnostic in lint(merged):
-            if os.path.abspath(diagnostic.file) != os.path.abspath(target_path):
-                continue
-            entry = {
-                "code": diagnostic.code,
-                "severity": diagnostic.severity,
-                "message": diagnostic.message,
-                "line": diagnostic.line,
-            }
-            (errors if diagnostic.severity == "error" else warnings).append(entry)
-        return ValidationResult(
-            not errors,
-            errors=errors,
-            warnings=warnings,
-            declaration_id=item.id,
-            declaration=item,
-        )
+        return _validate_review_document(ws, document, preliminary.declaration.kind,
+                                         replacing=os.path.abspath(target_path))
 
     # ---- queue operations ----
 
@@ -430,11 +327,7 @@ class ReviewStore:
         deployment_blockers = _validated_reason_codes(blocking_reasons)
         if write_auto_granted is not None and not isinstance(write_auto_granted, bool):
             raise TypeError("write_auto_granted must be a boolean or None")
-        effective_write_auto = (
-            write_auto_granted
-            if write_auto_granted is not None
-            else False
-        )
+        effective_write_auto = bool(write_auto_granted)
         if not effective_write_auto and "write_auto_not_granted" not in deployment_blockers:
             deployment_blockers.append("write_auto_not_granted")
 
@@ -450,14 +343,7 @@ class ReviewStore:
             current_fingerprint = workspace_fingerprint(
                 authoritative_paths, workspace=ws)
         policy.validate_registry(ws.registry)
-        target_path: Optional[str] = None
-        target_error = ""
-        if authoritative_paths:
-            # This also performs lexical + real-path containment checks.
-            target_path = self.validate_policy_target(
-                policy, authoritative_paths)
-        else:
-            target_error = "workspace_paths_required"
+        target_path = self.validate_policy_target(policy, authoritative_paths) if authoritative_paths else None
 
         parsed = _declaration_for_source(ws, source)
         effective_context = context
@@ -471,78 +357,25 @@ class ReviewStore:
             effective_context.client_id
             if effective_context is not None else _one_line(client))
 
-        # Idempotent retries of an already pending/approved declaration do not
-        # create another proposal.  Rejected content may be proposed again.
-        if parsed is not None:
-            content_hash = declaration_content_hash(parsed)
-            with _exclusive_file_lock(self.lock_path):
-                duplicate = self._exact_duplicate_locked(ws, content_hash)
-                if duplicate is not None:
-                    return self._handle_policy_duplicate_locked(
-                        duplicate,
-                        parsed,
-                        policy=policy,
-                        context=effective_context,
-                        client=(
-                            effective_context.client_id
-                            if effective_context is not None else ""),
-                        reason=reason,
-                    )
+        on_duplicate = partial(
+            self._handle_policy_duplicate_locked, policy=policy, context=effective_context,
+            client=effective_context.client_id if effective_context is not None else "",
+            reason=reason,
+        )
+        with self._submission_stage(ws, source, parsed, reason=reason, client=effective_client,
+                                    workspace_paths=authoritative_paths, on_duplicate=on_duplicate) as (initial, created):
+            if initial is None:
+                return created
 
-        initial = self.validate(ws, source)
-        if not initial.ok:
-            return {
-                "ok": False,
-                "status": "invalid",
-                "errors": initial.errors,
-                "warnings": initial.warnings,
-            }
-        assert initial.declaration is not None
-        content_hash = declaration_content_hash(initial.declaration)
+        runtime_blockers = [] if authoritative_paths else ["workspace_paths_required"]
         with _exclusive_file_lock(self.lock_path):
-            duplicate = self._exact_duplicate_locked(ws, content_hash)
-            if duplicate is not None:
-                return self._handle_policy_duplicate_locked(
-                    duplicate,
-                    initial.declaration,
-                    policy=policy,
-                    context=effective_context,
-                    client=(
-                        effective_context.client_id
-                        if effective_context is not None else ""),
-                    reason=reason,
-                )
-            created = self._stage_validated_locked(
-                initial, source, reason=reason, client=effective_client,
-                strict_audit=True)
-
-        runtime_blockers: List[str] = []
-        if target_error:
-            runtime_blockers.append(target_error)
-        current_ws = ws
-        current = initial
-
-        route_decl = current.declaration or initial.declaration
-        with _exclusive_file_lock(self.lock_path):
-            automatic_today = self._automatic_routes_today(_utc_date())
-            eligible = policy.assess(
-                route_decl,
-                warnings_count=len(current.warnings),
-                context=effective_context,
-                auto_approved_today=automatic_today,
-                blocking_reasons=runtime_blockers,
-                workspace_fingerprint=current_fingerprint,
-                write_auto_granted=effective_write_auto,
+            assess = partial(
+                policy.assess, initial.declaration, warnings_count=len(initial.warnings),
+                context=effective_context, auto_approved_today=self._automatic_routes_today(_utc_date()),
+                workspace_fingerprint=current_fingerprint, write_auto_granted=effective_write_auto,
             )
-            assessment = policy.assess(
-                route_decl,
-                warnings_count=len(current.warnings),
-                context=effective_context,
-                auto_approved_today=automatic_today,
-                blocking_reasons=runtime_blockers + deployment_blockers,
-                workspace_fingerprint=current_fingerprint,
-                write_auto_granted=effective_write_auto,
-            )
+            eligible = assess(blocking_reasons=runtime_blockers)
+            assessment = assess(blocking_reasons=runtime_blockers + deployment_blockers)
             self._record_route_locked(
                 created["proposal_id"], assessment, eligible=eligible)
 
@@ -552,7 +385,7 @@ class ReviewStore:
         assert authoritative_paths and target_path is not None
         approval = self.approve(
             created["proposal_id"],
-            current_ws,
+            ws,
             target_path,
             force=False,
             by=f"policy:{assessment.rule}@{policy.source_hash}",
@@ -592,14 +425,7 @@ class ReviewStore:
             "rule": assessment.rule,
             "tier": assessment.tier,
             "reason_codes": list(assessment.reason_codes),
-            "policy_hash": assessment.policy_hash,
-            "content_hash": assessment.content_hash,
-            "assessment_hash": assessment.assessment_hash,
-            "assessment": assessment.as_dict(),
-            "eligible_route": eligible.decision.value,
-            "eligible_rule": eligible.rule,
-            "eligible_reason_codes": list(eligible.reason_codes),
-            "eligible_assessment_hash": eligible.assessment_hash,
+            **_assessment_details(assessment, eligible),
         }
 
     def _submit_without_policy(
@@ -614,93 +440,53 @@ class ReviewStore:
     ) -> dict:
         self.audit_entries(strict=True)
         parsed = _declaration_for_source(ws, source)
-        if parsed is not None:
-            content_hash = declaration_content_hash(parsed)
-            with _exclusive_file_lock(self.lock_path):
-                duplicate = self._exact_duplicate_locked(ws, content_hash)
-                if duplicate is not None:
-                    return self._record_no_policy_duplicate_locked(
-                        duplicate,
-                        parsed,
-                        client=client,
-                        reason=reason,
-                        workspace_paths=workspace_paths,
-                        workspace=ws,
-                        write_auto_granted=write_auto_granted,
-                    )
-        result = self.validate(ws, source)
-        if not result.ok:
-            return {
-                "ok": False,
-                "status": "invalid",
-                "errors": result.errors,
-                "warnings": result.warnings,
-            }
-        assert result.declaration is not None
-        with _exclusive_file_lock(self.lock_path):
-            duplicate = self._exact_duplicate_locked(
-                ws, declaration_content_hash(result.declaration))
-            if duplicate is not None:
-                return self._record_no_policy_duplicate_locked(
-                    duplicate,
-                    result.declaration,
-                    client=client,
-                    reason=reason,
-                    workspace_paths=workspace_paths,
-                    workspace=ws,
-                    write_auto_granted=write_auto_granted,
-                )
-            created = self._stage_validated_locked(
-                result,
-                source,
-                reason=reason,
-                client=client,
-                strict_audit=True,
+        assess = partial(_no_policy_assessment, workspace_paths=workspace_paths, workspace=ws,
+                         write_auto_granted=write_auto_granted)
+
+        def on_duplicate(duplicate, declaration):
+            return self._write_duplicate_audit_locked(
+                duplicate, declaration, base=assess(declaration, warnings_count=0),
+                policy_hash=NO_POLICY_HASH, client=client, reason=reason,
             )
-            assessment = _no_policy_assessment(
-                result.declaration,
-                warnings_count=len(result.warnings),
-                workspace_paths=workspace_paths,
-                workspace=ws,
-                write_auto_granted=write_auto_granted,
-            )
+
+        with self._submission_stage(ws, source, parsed, reason=reason, client=client,
+                                    workspace_paths=workspace_paths, on_duplicate=on_duplicate) as (result, created):
+            if result is None:
+                return created
+            assessment = assess(result.declaration, warnings_count=len(result.warnings))
             self._record_route_locked(
                 created["proposal_id"], assessment, eligible=assessment)
         return _queued_submit_result(created, assessment, eligible=assessment)
 
-    def _record_no_policy_duplicate_locked(
-        self,
-        duplicate: Mapping[str, object],
-        declaration: ReviewableSource,
-        *,
-        client: str,
-        reason: str,
-        workspace_paths: Sequence[str],
-        workspace: Workspace,
-        write_auto_granted: bool,
-    ) -> dict:
-        base = _no_policy_assessment(
-            declaration,
-            warnings_count=0,
-            workspace_paths=workspace_paths,
-            workspace=workspace,
-            write_auto_granted=write_auto_granted,
-        )
-        assessment = RoutingAssessment(
-            decision=RoutingDecision.NO_OP,
-            rule="duplicate",
-            reason_codes=("exact_duplicate",),
-            policy_hash=NO_POLICY_HASH,
-            content_hash=base.content_hash,
-            input_snapshot=base.input_snapshot,
-        )
-        return self._write_duplicate_audit_locked(
-            duplicate,
-            declaration,
-            assessment=assessment,
-            client=client,
-            reason=reason,
-        )
+    @contextmanager
+    def _submission_stage(self, ws: Workspace, source: str, parsed: Optional[ReviewableSource],
+                          *, reason: str, client: str, workspace_paths: Sequence[str], on_duplicate: Callable):
+        """Yield the validated proposal while its staging lock is held.
+
+        Duplicates bypass validation on retries. A second check after validation
+        handles an overlapping submit. Terminal results carry no validation.
+        """
+        if parsed is not None:
+            content_hash = declaration_content_hash(parsed)
+            with _exclusive_file_lock(self.lock_path):
+                duplicate = self._exact_duplicate_locked(ws, content_hash, workspace_paths)
+                if duplicate is not None:
+                    yield None, on_duplicate(duplicate, parsed)
+                    return
+        result = self.validate(ws, source)
+        if not result.ok:
+            yield None, {"ok": False, "status": "invalid",
+                         "errors": result.errors, "warnings": result.warnings}
+            return
+        assert result.declaration is not None
+        with _exclusive_file_lock(self.lock_path):
+            duplicate = self._exact_duplicate_locked(
+                ws, declaration_content_hash(result.declaration), workspace_paths)
+            if duplicate is not None:
+                yield None, on_duplicate(duplicate, result.declaration)
+                return
+            yield result, self._stage_validated_locked(
+                result, source, reason=reason, client=client, strict_audit=True)
 
     def _stage_validated_locked(
         self,
@@ -725,9 +511,8 @@ class ReviewStore:
             self.proposals_dir, proposal.id + PROPOSAL_SUFFIX)
         _write_proposal(proposal)
         self._audit_once(
-            "propose", proposal.id, client=proposal.client,
-            declaration=result.declaration_id, reason=proposal.reason,
-            strict=strict_audit)
+            "propose", proposal.id, strict_audit, client=proposal.client,
+            declaration=result.declaration_id, reason=proposal.reason)
         return {
             "ok": True,
             "status": "pending_review",
@@ -738,19 +523,27 @@ class ReviewStore:
         }
 
     def _exact_duplicate_locked(
-        self, ws: Workspace, content_hash: str,
+        self, ws: Workspace, content_hash: str, workspace_paths: Sequence[str] = (),
     ) -> Optional[dict]:
-        workspace_has_content = any(
-            declaration_content_hash(declaration) == content_hash
-            for declaration in ws.reviewable_sources())
+        approved_content_present = None
         for proposal in self.list(status="all"):
             if proposal.status not in ("pending", "approved"):
                 continue
             declaration = _declaration_for_source(ws, proposal.source)
             if (declaration is not None
                     and declaration_content_hash(declaration) == content_hash):
-                if proposal.status == "approved" and not workspace_has_content:
-                    continue
+                if proposal.status == "approved":
+                    if approved_content_present is None:
+                        # Another submit may have approved this proposal since
+                        # the caller loaded its workspace. Check source inside
+                        # the same lock as the duplicate decision.
+                        if workspace_paths:
+                            ws = Workspace.load(workspace_paths)
+                        approved_content_present = any(
+                            declaration_content_hash(item) == content_hash
+                            for item in ws.reviewable_sources())
+                    if not approved_content_present:
+                        continue
                 return {
                     "proposal_id": proposal.id,
                     "duplicate_of": proposal.id,
@@ -784,16 +577,9 @@ class ReviewStore:
                 fallback_after_route = True
         if route is None:
             return {}
-        return {
-            "routed_decision": str(route.get("decision", "")),
-            "routed_rule": str(route.get("rule", "")),
-            "routed_policy_hash": str(route.get("policy_hash", "")),
-            "routed_content_hash": str(route.get("content_hash", "")),
-            "routed_assessment_hash": str(route.get("assessment_hash", "")),
-            "routed_eligible_assessment_hash": str(
-                route.get("eligible_assessment_hash", "")),
-            "route_fallback_recorded": fallback_after_route,
-        }
+        fields = ("decision", "rule", "policy_hash", "content_hash", "assessment_hash", "eligible_assessment_hash")
+        return {**{"routed_" + key: str(route.get(key, "")) for key in fields},
+                "route_fallback_recorded": fallback_after_route}
 
     def _handle_policy_duplicate_locked(
         self,
@@ -811,14 +597,15 @@ class ReviewStore:
                 and not duplicate.get("route_fallback_recorded")):
             return self._downgrade_routed_duplicate_locked(
                 duplicate, declaration, policy=policy)
-        return self._record_duplicate_locked(
-            duplicate,
+        base = policy.assess(
             declaration,
-            policy=policy,
+            warnings_count=0,
             context=context,
-            client=client,
-            reason=reason,
+            auto_approved_today=self._automatic_routes_today(_utc_date()),
         )
+        return self._write_duplicate_audit_locked(
+            duplicate, declaration, base=base, policy_hash=policy.source_hash,
+            client=client, reason=reason)
 
     def _downgrade_routed_duplicate_locked(
         self,
@@ -838,20 +625,10 @@ class ReviewStore:
             duplicate.get("routed_assessment_hash", ""))
         eligible_hash = str(
             duplicate.get("routed_eligible_assessment_hash", ""))
-        proposal = self.get(proposal_id)
-        if proposal is not None:
-            proposal.routed = f"queue:fallback:{original_rule}"
-            _write_proposal(proposal)
-        self._audit_once(
-            "route_fallback",
-            proposal_id,
-            policy_hash=policy_hash,
-            original_rule=original_rule,
-            reason_codes=["retry_after_routed_auto_approve"],
-            content_hash=content_hash,
-            assessment_hash=assessment_hash,
-            eligible_assessment_hash=eligible_hash or assessment_hash,
-            strict=True,
+        self._set_routed_locked(proposal_id, f"queue:fallback:{original_rule}")
+        self._record_fallback_locked(
+            proposal_id, original_rule, "retry_after_routed_auto_approve", policy_hash,
+            content_hash, assessment_hash, eligible_hash or assessment_hash,
         )
         return {
             "ok": True,
@@ -877,47 +654,21 @@ class ReviewStore:
             "recovered": False,
         }
 
-    def _record_duplicate_locked(
-        self,
-        duplicate: Mapping[str, object],
-        declaration: ReviewableSource,
-        *,
-        policy: ReviewPolicy,
-        context: Optional[ProposalContext],
-        client: str,
-        reason: str,
-    ) -> dict:
-        base = policy.assess(
-            declaration,
-            warnings_count=0,
-            context=context,
-            auto_approved_today=self._automatic_routes_today(_utc_date()),
-        )
-        assessment = RoutingAssessment(
-            decision=RoutingDecision.NO_OP,
-            rule="duplicate",
-            reason_codes=("exact_duplicate",),
-            policy_hash=policy.source_hash,
-            content_hash=base.content_hash,
-            input_snapshot=base.input_snapshot,
-        )
-        return self._write_duplicate_audit_locked(
-            duplicate,
-            declaration,
-            assessment=assessment,
-            client=client,
-            reason=reason,
-        )
-
     def _write_duplicate_audit_locked(
         self,
         duplicate: Mapping[str, object],
         declaration: ReviewableSource,
         *,
-        assessment: RoutingAssessment,
+        base: RoutingAssessment,
+        policy_hash: str,
         client: str,
         reason: str,
     ) -> dict:
+        assessment = RoutingAssessment(
+            decision=RoutingDecision.NO_OP, rule="duplicate", reason_codes=("exact_duplicate",),
+            policy_hash=policy_hash, content_hash=base.content_hash,
+            input_snapshot=base.input_snapshot,
+        )
         proposal_id = str(duplicate.get("proposal_id", ""))
         duplicate_of = str(duplicate.get("duplicate_of", ""))
         existing_status = str(duplicate.get("existing_status", ""))
@@ -932,11 +683,7 @@ class ReviewStore:
             client=_one_line(client),
             reason=_one_line(reason),
             policy_hash=assessment.policy_hash,
-            rule=assessment.rule,
-            reason_codes=list(assessment.reason_codes),
-            input_snapshot=assessment.input_snapshot,
-            content_hash=assessment.content_hash,
-            assessment_hash=assessment.assessment_hash,
+            **_audit_assessment_fields(assessment),
             assessment=assessment.as_dict(),
         )
         return {
@@ -953,14 +700,7 @@ class ReviewStore:
             "warnings": [],
             "rule": assessment.rule,
             "reason_codes": list(assessment.reason_codes),
-            "policy_hash": assessment.policy_hash,
-            "content_hash": assessment.content_hash,
-            "assessment_hash": assessment.assessment_hash,
-            "assessment": assessment.as_dict(),
-            "eligible_route": RoutingDecision.NO_OP.value,
-            "eligible_rule": assessment.rule,
-            "eligible_reason_codes": list(assessment.reason_codes),
-            "eligible_assessment_hash": assessment.assessment_hash,
+            **_assessment_details(assessment, assessment),
         }
 
     def _record_route_locked(
@@ -970,33 +710,36 @@ class ReviewStore:
         *,
         eligible: RoutingAssessment,
     ) -> None:
-        proposal = self.get(proposal_id)
-        if proposal is not None:
-            proposal.routed = f"{assessment.decision.value}:{assessment.rule}"
-            _write_proposal(proposal)
+        self._set_routed_locked(proposal_id, f"{assessment.decision.value}:{assessment.rule}")
         self._audit_once(
-            "route",
-            proposal_id,
+            "route", proposal_id, True,
             policy_hash=assessment.policy_hash,
             decision=assessment.decision.value,
-            rule=assessment.rule,
-            reason_codes=list(assessment.reason_codes),
-            input_snapshot=assessment.input_snapshot,
-            content_hash=assessment.content_hash,
-            assessment_hash=assessment.assessment_hash,
+            **_audit_assessment_fields(assessment),
             tier=assessment.tier,
             sample_bucket=assessment.sample_bucket,
             assessment=assessment.as_dict(),
-            eligible_route=eligible.decision.value,
-            eligible_rule=eligible.rule,
-            eligible_reason_codes=list(eligible.reason_codes),
-            eligible_assessment_hash=eligible.assessment_hash,
+            **_eligible_details(eligible),
             eligible_assessment=eligible.as_dict(),
             workspace_fingerprint=assessment.input_snapshot.get(
                 "workspace", {}).get("fingerprint", ""),
             write_auto_granted=assessment.input_snapshot.get(
                 "deployment", {}).get("write_auto_granted"),
-            strict=True,
+        )
+
+    def _set_routed_locked(self, proposal_id: str, routed: str) -> None:
+        proposal = self.get(proposal_id)
+        if proposal is not None:
+            proposal.routed = routed
+            _write_proposal(proposal)
+
+    def _record_fallback_locked(
+        self, proposal_id, rule, reason, policy_hash, content_hash, assessment_hash, eligible_hash,
+    ):
+        self._audit_once(
+            "route_fallback", proposal_id, True, policy_hash=policy_hash, original_rule=rule,
+            reason_codes=[reason], content_hash=content_hash, assessment_hash=assessment_hash,
+            eligible_assessment_hash=eligible_hash,
         )
 
     def _route_fallback(
@@ -1010,20 +753,10 @@ class ReviewStore:
     ) -> dict:
         proposal_id = str(created["proposal_id"])
         with _exclusive_file_lock(self.lock_path):
-            proposal = self.get(proposal_id)
-            if proposal is not None:
-                proposal.routed = f"queue:fallback:{assessment.rule}"
-                _write_proposal(proposal)
-            self._audit_once(
-                "route_fallback",
-                proposal_id,
-                policy_hash=assessment.policy_hash,
-                original_rule=assessment.rule,
-                reason_codes=[reason_code],
-                content_hash=assessment.content_hash,
-                assessment_hash=assessment.assessment_hash,
-                eligible_assessment_hash=eligible.assessment_hash,
-                strict=True,
+            self._set_routed_locked(proposal_id, f"queue:fallback:{assessment.rule}")
+            self._record_fallback_locked(
+                proposal_id, assessment.rule, reason_code, assessment.policy_hash,
+                assessment.content_hash, assessment.assessment_hash, eligible.assessment_hash,
             )
         payload = dict(created)
         payload.update({
@@ -1033,14 +766,7 @@ class ReviewStore:
             "route_rule": f"fallback:{assessment.rule}",
             "rule": f"fallback:{assessment.rule}",
             "reason_codes": [reason_code],
-            "policy_hash": assessment.policy_hash,
-            "content_hash": assessment.content_hash,
-            "assessment_hash": assessment.assessment_hash,
-            "assessment": assessment.as_dict(),
-            "eligible_route": eligible.decision.value,
-            "eligible_rule": eligible.rule,
-            "eligible_reason_codes": list(eligible.reason_codes),
-            "eligible_assessment_hash": eligible.assessment_hash,
+            **_assessment_details(assessment, eligible),
         })
         if approval is not None:
             payload["approval_error"] = copy.deepcopy(dict(approval))
@@ -1069,6 +795,24 @@ class ReviewStore:
         if os.path.isfile(path):
             return _read_proposal(path)
         return None
+
+    def _pending_proposal(self, proposal_id):
+        proposal = self.get(proposal_id)
+        if proposal is None:
+            return None, {"ok": False, "status": "not_found", "proposal_id": proposal_id}
+        if proposal.status != "pending":
+            return None, {"ok": False, "status": f"already_{proposal.status}", "proposal_id": proposal.id}
+        return proposal, None
+
+    def _finish_approval(self, proposal, details, *, warnings, recovered):
+        decision = self._audit_once("approve", proposal.id, True, **details)
+        proposal.status = "approved"
+        proposal.decided_at = str(decision["ts"])
+        proposal.merged_into = details["into"]
+        _write_proposal(proposal)
+        return {"ok": True, "status": "approved", "proposal_id": proposal.id,
+                "declaration_id": details["declaration"], "merged_into": proposal.merged_into,
+                "warnings": warnings, "recovered": recovered}
 
     def approve(
         self,
@@ -1122,64 +866,56 @@ class ReviewStore:
             raise TypeError("target_context must be a boolean")
         into_path = os.path.abspath(into)
         with _exclusive_file_lock(self.lock_path):
-            proposal = self.get(proposal_id)
-            if proposal is None:
-                return {"ok": False, "status": "not_found", "proposal_id": proposal_id}
-            if proposal.status != "pending":
-                return {"ok": False, "status": f"already_{proposal.status}",
-                        "proposal_id": proposal.id}
+            proposal, error = self._pending_proposal(proposal_id)
+            if error:
+                return error
+            def failure(status, **fields):
+                return {"ok": False, "status": status, "proposal_id": proposal.id, **fields}
+
             proposed_item = _declaration_for_source(ws, proposal.source)
             if (
                 proposed_item is not None
                 and proposed_item.kind in RESERVED_EDGE_KINDS
                 and not target_context
             ):
-                return {
-                    "ok": False,
-                    "status": "edge_target_context_required",
-                    "proposal_id": proposal.id,
-                    "hint": (
-                        "use the explicit Edge confirmation API/CLI so the "
-                        "proposal is recompiled in edges.mem or *.edges.mem"),
-                }
+                return failure("edge_target_context_required", hint=(
+                    "use the explicit Edge confirmation API/CLI so the "
+                    "proposal is recompiled in edges.mem or *.edges.mem"))
 
             prior = self._decision(proposal.id)
+            applied = _applied_target_matches(proposal) if not prior else None
+            if applied is False:
+                return failure("target_marker_mismatch")
             if prior and prior.get("action") == "reject":
                 proposal.status = "rejected"
                 proposal.decided_at = str(prior.get("ts", ""))
                 proposal.reject_reason = str(prior.get("reason", ""))
                 _write_proposal(proposal)
-                return {"ok": False, "status": "already_rejected",
-                        "proposal_id": proposal.id}
+                return failure("already_rejected")
             if prior and prior.get("action") == "approve" and prior.get("into"):
                 # Recovery must finish the original target, even if a retry
                 # accidentally supplies a different --into path.
                 into_path = os.path.abspath(str(prior["into"]))
+            elif applied:
+                into_path = proposal._pending_approval["audit"]["into"]
 
             if expected_fingerprint:
                 try:
                     self._validate_automatic_target(into_path, fresh_paths)
                 except PolicyError as exc:
-                    return {
-                        "ok": False,
-                        "status": "invalid_auto_merge_target",
-                        "proposal_id": proposal.id,
-                        "error": str(exc),
-                    }
+                    return failure("invalid_auto_merge_target", error=str(exc))
                 if (automatic_daily_limit is not None
                         and self._automatic_routes_today(_utc_date())
                         > automatic_daily_limit):
-                    return {
-                        "ok": False,
-                        "status": "daily_limit_reached",
-                        "proposal_id": proposal.id,
-                    }
+                    return failure("daily_limit_reached")
+
+            if applied:
+                return self._finish_approval(proposal, proposal._pending_approval["audit"],
+                                             warnings=[], recovered=True)
 
             current = _read_text(into_path)
-            proposed_declaration = _declaration_for_source(ws, proposal.source)
             proposed_hash = (
-                declaration_content_hash(proposed_declaration)
-                if proposed_declaration is not None else "")
+                declaration_content_hash(proposed_item) if proposed_item is not None else "")
             marker_lines = _approval_marker_lines(current, proposal.id)
             marker_present = bool(marker_lines)
             content_present = (
@@ -1190,11 +926,7 @@ class ReviewStore:
                 marker_present
                 and _approval_marker_valid(marker_lines, proposed_hash))
             if marker_present and not (content_present and marker_valid):
-                return {
-                    "ok": False,
-                    "status": "target_marker_mismatch",
-                    "proposal_id": proposal.id,
-                }
+                return failure("target_marker_mismatch")
             already_merged = marker_present and content_present and marker_valid
 
             if expected_fingerprint and not already_merged:
@@ -1203,30 +935,16 @@ class ReviewStore:
                     actual_fingerprint = workspace_fingerprint(
                         fresh_paths, workspace=fresh_ws)
                 except Exception as exc:
-                    return {
-                        "ok": False,
-                        "status": "workspace_reload_failed",
-                        "proposal_id": proposal.id,
-                        "error": str(exc),
-                    }
+                    return failure("workspace_reload_failed", error=str(exc))
                 if actual_fingerprint != expected_fingerprint:
-                    return {
-                        "ok": False,
-                        "status": "workspace_changed",
-                        "proposal_id": proposal.id,
-                        "expected_fingerprint": expected_fingerprint,
-                        "actual_fingerprint": actual_fingerprint,
-                    }
+                    return failure("workspace_changed", expected_fingerprint=expected_fingerprint,
+                                   actual_fingerprint=actual_fingerprint)
                 ws = fresh_ws
                 if expected_evidence_verification is not None:
                     fresh_declaration = _declaration_for_source(
                         fresh_ws, proposal.source)
                     if evidence_verifier is None:
-                        return {
-                            "ok": False,
-                            "status": "evidence_reverification_unavailable",
-                            "proposal_id": proposal.id,
-                        }
+                        return failure("evidence_reverification_unavailable")
                     fresh_proof = _invoke_evidence_verifier(
                         evidence_verifier,
                         fresh_declaration.evidence if fresh_declaration else None,
@@ -1234,12 +952,7 @@ class ReviewStore:
                     )
                     expected = expected_evidence_verification
                     if not _evidence_verification_matches(expected, fresh_proof):
-                        return {
-                            "ok": False,
-                            "status": "evidence_changed",
-                            "proposal_id": proposal.id,
-                            "reason": fresh_proof.reason,
-                        }
+                        return failure("evidence_changed", reason=fresh_proof.reason)
 
             # A prior process may have atomically replaced the target and
             # crashed before persisting proposal status.  The source marker
@@ -1248,7 +961,6 @@ class ReviewStore:
                 declaration_id = _declaration_id(proposal.source)
                 warnings: List[dict] = []
                 forced = False
-                stamp = str((prior or {}).get("ts") or _now_iso())
             else:
                 # Re-validate against the *current* workspace: it may have
                 # changed since the proposal was staged.
@@ -1258,55 +970,39 @@ class ReviewStore:
                     self.validate(ws, proposal.source)
                 )
                 if not result.ok and not force:
-                    return {
-                        "ok": False,
-                        "status": "stale_or_invalid",
-                        "proposal_id": proposal.id,
-                        "errors": result.errors,
-                        "warnings": result.warnings,
-                        "hint": "fix the workspace or re-propose; --force overrides",
-                    }
+                    return failure("stale_or_invalid", errors=result.errors, warnings=result.warnings,
+                                   hint="fix the workspace or re-propose; --force overrides")
                 declaration_id = result.declaration_id
                 warnings = result.warnings
                 forced = bool(force and not result.ok)
-                stamp = _now_iso()
-                block = (
-                    f"\n# approved from proposal {proposal.id} "
-                    f"content {proposed_hash} at {stamp}\n"
-                    + proposal.source.rstrip("\n") + "\n"
-                )
-                os.makedirs(os.path.dirname(into_path) or ".", exist_ok=True)
-                _atomic_write(into_path, current + block)
 
-            # Commit order is target -> audit -> proposal state.  Every stage
-            # is idempotent, so a retry completes an interrupted approval
-            # without duplicating source or audit records.
-            self._audit_once(
-                "approve", proposal.id, by=by, into=into_path,
-                declaration=declaration_id, forced=forced, strict=True, **extra)
-            proposal.status = "approved"
-            proposal.decided_at = stamp
-            proposal.merged_into = into_path
-            _write_proposal(proposal)
-            return {
-                "ok": True,
-                "status": "approved",
-                "proposal_id": proposal.id,
-                "declaration_id": declaration_id,
-                "merged_into": into_path,
-                "warnings": warnings,
-                "recovered": already_merged,
-            }
+            details = {"by": by, "into": into_path, "declaration": declaration_id, "forced": forced, **extra}
+            if not already_merged:
+                stamp = _now_iso()
+                _audit_entry("approve", proposal.id, stamp, details)
+                marker = f"# approved from proposal {proposal.id} content {proposed_hash} at {stamp}"
+                block = "\n" + marker + "\n" + proposal.source.rstrip("\n") + "\n"
+                os.makedirs(os.path.dirname(into_path) or ".", exist_ok=True)
+                # Record where to look before replacing the source. A retry
+                # can then distinguish an uncommitted intent from an applied one.
+                proposal._pending_approval = {"marker": marker, "audit": details}
+                _atomic_write(proposal.path, _proposal_text(proposal))
+                _atomic_write(into_path, current + block)
+            return self._finish_approval(proposal, details, warnings=warnings, recovered=already_merged)
 
     def reject(self, proposal_id: str, *, reason: str = "", by: str = "human") -> dict:
         with _exclusive_file_lock(self.lock_path):
-            proposal = self.get(proposal_id)
-            if proposal is None:
-                return {"ok": False, "status": "not_found", "proposal_id": proposal_id}
-            if proposal.status != "pending":
-                return {"ok": False, "status": f"already_{proposal.status}",
-                        "proposal_id": proposal.id}
+            proposal, error = self._pending_proposal(proposal_id)
+            if error:
+                return error
             prior = self._decision(proposal.id)
+            if not prior:
+                applied = _applied_target_matches(proposal)
+                if applied is False:
+                    return {"ok": False, "status": "target_marker_mismatch", "proposal_id": proposal.id}
+                if applied:
+                    self._finish_approval(proposal, proposal._pending_approval["audit"], warnings=[], recovered=True)
+                    return {"ok": False, "status": "already_approved", "proposal_id": proposal.id}
             if prior and prior.get("action") == "approve":
                 proposal.status = "approved"
                 proposal.decided_at = str(prior.get("ts", ""))
@@ -1315,12 +1011,14 @@ class ReviewStore:
                 return {"ok": False, "status": "already_approved",
                         "proposal_id": proposal.id}
             proposal.status = "rejected"
-            proposal.decided_at = str((prior or {}).get("ts") or _now_iso())
             proposal.reject_reason = _one_line(
                 str((prior or {}).get("reason") or reason))
-            self._audit_once(
-                "reject", proposal.id, by=by, reason=proposal.reject_reason,
-                strict=True)
+            decision = self._audit_once(
+                "reject", proposal.id, True, by=by, reason=proposal.reject_reason)
+            # The persisted decision is the timestamp authority. Reading the
+            # clock again can disagree across a second boundary, including
+            # when completing a previously interrupted proposal write.
+            proposal.decided_at = str(decision["ts"])
             _write_proposal(proposal)
             return {"ok": True, "status": "rejected", "proposal_id": proposal.id}
 
@@ -1354,30 +1052,24 @@ class ReviewStore:
             "proposal_id": clean_proposal,
         }
 
-    def _audit(self, action: str, proposal_id: str, **details) -> None:
-        overlap = AUDIT_BASE_RESERVED & set(details)
-        if overlap:
-            raise ValueError(
-                "audit details cannot override reserved field(s): "
-                + ", ".join(sorted(overlap)))
+    def _audit(self, action: str, proposal_id: str, /, **details) -> dict:
         os.makedirs(self.staging_dir, exist_ok=True)
-        entry = {"ts": _now_iso(), "action": action, "proposal_id": proposal_id}
-        entry.update({k: v for k, v in details.items() if v not in ("", None)})
-        _validate_audit_entry(entry)
-        with open(self.audit_path, "a", encoding="utf-8") as f:
+        entry = _audit_entry(action, proposal_id, _now_iso(), details)
+        # A JSON string may contain a lone surrogate. Preserve it as a JSON
+        # escape while retaining ordinary UTF-8 text for all encodable input.
+        with open(self.audit_path, "a", encoding="utf-8", errors="backslashreplace") as f:
             f.write(json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n")
             f.flush()
             os.fsync(f.fileno())
+        return entry
 
     def _audit_once(
-        self, action: str, proposal_id: str, *, strict: bool = False, **details,
-    ) -> None:
-        if any(
-                entry.get("action") == action
-                and entry.get("proposal_id") == proposal_id
-                for entry in self._audit_entries(strict=strict)):
-            return
-        self._audit(action, proposal_id, **details)
+        self, action: str, proposal_id: str, strict: bool, /, **details,
+    ) -> dict:
+        for entry in self._audit_entries(strict=strict):
+            if entry.get("action") == action and entry.get("proposal_id") == proposal_id:
+                return entry
+        return self._audit(action, proposal_id, **details)
 
     def _audit_entries(self, *, strict: bool = False) -> List[dict]:
         if not os.path.isfile(self.audit_path):
@@ -1412,49 +1104,48 @@ class ReviewStore:
         return entries
 
     def _automatic_routes_today(self, day: str) -> int:
-        proposal_ids = {
-            str(entry.get("proposal_id", ""))
-            for entry in self._audit_entries(strict=True)
-            if str(entry.get("ts", ""))[:10] == day
-            and entry.get("action") == "route"
-            and entry.get("decision") == RoutingDecision.AUTO_APPROVE.value
-            and entry.get("proposal_id")
-        }
-        return len(proposal_ids)
+        return len(_automatic_route_reservation_ids(self._audit_entries(strict=True), day))
 
     def _decision(self, proposal_id: str) -> Optional[dict]:
-        decisions = [
-            entry for entry in self._audit_entries(strict=True)
-            if entry.get("proposal_id") == proposal_id
-            and entry.get("action") in ("approve", "reject")
-        ]
-        return decisions[-1] if decisions else None
+        for entry in reversed(self._audit_entries(strict=True)):
+            if entry.get("proposal_id") == proposal_id and entry.get("action") in ("approve", "reject"):
+                return entry
+        return None
 
 
 # ---- proposal file format ----
 
+def _applied_target_matches(proposal: Proposal) -> Optional[bool]:
+    """None before replacement, otherwise whether the recorded source block is intact."""
+    intent = proposal._pending_approval
+    if intent is None:
+        return None
+    content = _read_text(intent["audit"]["into"])
+    markers = _approval_marker_lines(content, proposal.id)
+    if not markers:
+        return None
+    block = intent["marker"] + "\n" + proposal.source.rstrip("\n") + "\n"
+    return markers == [intent["marker"]] and "\n" + block in "\n" + content
+
+
 def _write_proposal(proposal: Proposal) -> None:
+    _atomic_write(proposal.path, _proposal_text(proposal))
+
+
+def _proposal_text(proposal: Proposal) -> str:
     lines = [
         "# memdsl:proposal",
         f"# id: {proposal.id}",
         f"# status: {proposal.status}",
         f"# created_at: {proposal.created_at}",
     ]
-    if proposal.client:
-        lines.append(f"# client: {proposal.client}")
-    if proposal.reason:
-        lines.append(f"# reason: {proposal.reason}")
-    if proposal.decided_at:
-        lines.append(f"# decided_at: {proposal.decided_at}")
-    if proposal.merged_into:
-        lines.append(f"# merged_into: {proposal.merged_into}")
-    if proposal.reject_reason:
-        lines.append(f"# reject_reason: {proposal.reject_reason}")
-    if proposal.routed:
-        lines.append(f"# routed: {proposal.routed}")
-    lines.append(HEADER_END)
-    body = "\n".join(lines) + "\n" + proposal.source
-    _atomic_write(proposal.path, body)
+    for name in _PROPOSAL_DETAILS:
+        value = getattr(proposal, name)
+        if value:
+            lines.append(f"# {name}: {value}")
+    if proposal.status == "pending" and proposal._pending_approval is not None:
+        lines.append("# pending_approval: " + json.dumps(proposal._pending_approval, allow_nan=False))
+    return "\n".join([*lines, HEADER_END, proposal.source])
 
 
 def _read_proposal(path: str) -> Optional[Proposal]:
@@ -1462,33 +1153,23 @@ def _read_proposal(path: str) -> Optional[Proposal]:
         text = open(path, "r", encoding="utf-8").read()
     except OSError:
         return None
+    lines = iter(text.splitlines())
     meta = {}
-    source_lines: List[str] = []
-    in_header = True
-    for line in text.splitlines():
-        if in_header:
-            if line.strip() == HEADER_END:
-                in_header = False
-                continue
-            if line.startswith("# ") and ": " in line:
-                key, _, value = line[2:].partition(": ")
-                meta[key.strip()] = value.strip()
-            continue
-        source_lines.append(line)
-    if in_header or "id" not in meta:
+    for line in lines:
+        if line.strip() == HEADER_END:
+            break
+        if line.startswith("# ") and ": " in line:
+            key, _, value = line[2:].partition(": ")
+            meta[key.strip()] = value.strip()
+    else:
+        return None
+    if "id" not in meta:
         return None
     return Proposal(
-        id=meta.get("id", ""),
-        status=meta.get("status", "pending"),
-        created_at=meta.get("created_at", ""),
-        client=meta.get("client", ""),
-        reason=meta.get("reason", ""),
-        source="\n".join(source_lines).strip() + "\n",
-        path=path,
-        decided_at=meta.get("decided_at", ""),
-        merged_into=meta.get("merged_into", ""),
-        reject_reason=meta.get("reject_reason", ""),
-        routed=meta.get("routed", ""),
+        id=meta["id"], status=meta.get("status", "pending"), created_at=meta.get("created_at", ""),
+        source="\n".join(lines).strip() + "\n", path=path,
+        _pending_approval=json.loads(meta["pending_approval"]) if "pending_approval" in meta else None,
+        **{name: meta.get(name, "") for name in _PROPOSAL_DETAILS},
     )
 
 
@@ -1517,22 +1198,58 @@ def _read_text(path: str) -> str:
         return ""
 
 
-def _declaration_id(source: str) -> str:
+def _validation_workspace(ws: Workspace, *, replacing: str = "") -> Workspace:
+    """Make independent source lists while sharing the existing registry and declarations."""
+    def retain(items, *, paths=False):
+        if not replacing:
+            return list(items)
+        return [item for item in items
+                if os.path.abspath(item if paths else item.file) != replacing]
+
+    return Workspace(
+        declarations=retain(ws.declarations), explicit_edges=retain(ws.explicit_edges),
+        edge_events=retain(ws.edge_events), files=retain(ws.files, paths=True),
+        registry=ws.registry, documents=retain(ws.documents), schema_version=ws.schema_version,
+        linking_visibility=ws.linking_visibility, enforcement_mode=ws.enforcement_mode,
+        explicit_edges_enabled=ws.explicit_edges_enabled,
+    )
+
+
+def _validate_review_document(ws, document, kind, *, replacing=""):
+    merged = _validation_workspace(ws, replacing=replacing)
+    merged.add_document(document)
+    collection, _, _ = _source_form(kind)
+    item = getattr(merged, collection)[-1]
+
+    def same_file(diagnostic):
+        if replacing:
+            return os.path.abspath(diagnostic.file) == replacing
+        return diagnostic.file == PROPOSAL_FILE_MARKER
+
+    diagnostics = (d for d in lint(merged) if same_file(d))
+    return _validation_result(item, diagnostics)
+
+
+def _validation_result(item, diagnostics):
+    errors, warnings = [], []
+    for d in diagnostics:
+        entry = {"code": d.code, "severity": d.severity, "message": d.message, "line": d.line}
+        (errors if d.severity == "error" else warnings).append(entry)
+    return ValidationResult(
+        not errors, errors=errors, warnings=warnings, declaration_id=item.id, declaration=item)
+
+
+def _declaration_id(source: str, *, unparseable: str = "") -> str:
     try:
         doc = parse_text(source, file=PROPOSAL_FILE_MARKER)
     except ParseError:
-        return ""
-    items = (
-        list(doc.declarations) + list(doc.explicit_edges) + list(doc.edge_events)
-    )
+        return unparseable
+    items = _document_items(doc)
     if not items:
         return ""
     item = items[0]
-    if item.kind in {"relation_edge", "explicit_edge"}:
-        return f"relation_edge:{item.name}"
-    if item.kind in {"relation_edge_event", "explicit_edge_event"}:
-        return f"relation_edge_event:{item.name}"
-    return f"{item.kind}:{item.name}"
+    _, _, canonical_kind = _source_form(item.kind)
+    return f"{canonical_kind}:{item.name}"
 
 
 def _declaration_for_source(
@@ -1542,10 +1259,7 @@ def _declaration_for_source(
         doc = parse_text(str(source or "").strip(), file=PROPOSAL_FILE_MARKER)
     except ParseError:
         return None
-    items = (
-        list(doc.declarations) + list(doc.explicit_edges) + list(doc.edge_events)
-    )
-    if len(items) != 1:
+    if len(_document_items(doc)) != 1:
         return None
     probe = Workspace(
         registry=ws.registry,
@@ -1596,17 +1310,39 @@ def _target_contains_exact_declaration(
         document = parse_text(target_text, file="<approval-target>")
     except ParseError:
         return False
-    target = Workspace(
-        registry=registry,
-        schema_version=registry.workspace_schema_version,
-        linking_visibility=registry.linking_visibility,
-        enforcement_mode=registry.enforcement_mode,
-        explicit_edges_enabled=registry.explicit_edges_enabled,
-    )
-    target.add_document(document)
+    probe.add_document(document)
     return any(
         declaration_content_hash(declaration) == expected
-        for declaration in target.reviewable_sources())
+        for declaration in probe.reviewable_sources())
+
+
+def _audit_assessment_fields(assessment: RoutingAssessment) -> dict:
+    return {
+        "rule": assessment.rule,
+        "reason_codes": list(assessment.reason_codes),
+        "input_snapshot": assessment.input_snapshot,
+        "content_hash": assessment.content_hash,
+        "assessment_hash": assessment.assessment_hash,
+    }
+
+
+def _eligible_details(eligible: RoutingAssessment) -> dict:
+    return {
+        "eligible_route": eligible.decision.value,
+        "eligible_rule": eligible.rule,
+        "eligible_reason_codes": list(eligible.reason_codes),
+        "eligible_assessment_hash": eligible.assessment_hash,
+    }
+
+
+def _assessment_details(assessment: RoutingAssessment, eligible: RoutingAssessment) -> dict:
+    return {
+        "policy_hash": assessment.policy_hash,
+        "content_hash": assessment.content_hash,
+        "assessment_hash": assessment.assessment_hash,
+        "assessment": assessment.as_dict(),
+        **_eligible_details(eligible),
+    }
 
 
 def _queued_submit_result(
@@ -1624,14 +1360,7 @@ def _queued_submit_result(
         "rule": assessment.rule,
         "tier": assessment.tier,
         "reason_codes": list(assessment.reason_codes),
-        "policy_hash": assessment.policy_hash,
-        "content_hash": assessment.content_hash,
-        "assessment_hash": assessment.assessment_hash,
-        "assessment": assessment.as_dict(),
-        "eligible_route": eligible.decision.value,
-        "eligible_rule": eligible.rule,
-        "eligible_reason_codes": list(eligible.reason_codes),
-        "eligible_assessment_hash": eligible.assessment_hash,
+        **_assessment_details(assessment, eligible),
     })
     return payload
 
@@ -1652,44 +1381,17 @@ def _no_policy_assessment(
         except Exception:
             fingerprint = ""
     content_hash = declaration_content_hash(declaration)
-    snapshot = {
-        "declaration": {
-            "id": declaration.id,
-            "kind": declaration.kind,
-            "runtime_role": declaration.runtime_role,
-            "status": declaration.status,
-            "scope": declaration.scope or "",
-            "force": declaration.force or "",
-            "capabilities": sorted(declaration.capabilities),
-            "has_access_policy": bool(declaration.access_policy),
-            "relations": {
-                key: sorted(values)
-                for key, values in sorted(declaration.relations().items())
-                if values
-            },
-            "warnings_count": warnings_count,
-            "content_hash": content_hash,
-        },
-        "context": None,
-        "policy": {
-            "version": "",
-            "policy_hash": NO_POLICY_HASH,
-            "auto_approved_today": 0,
-            "max_auto_approve_per_day": 0,
-        },
-        "workspace": {"fingerprint": fingerprint},
-        "deployment": {"write_auto_granted": write_auto_granted},
-    }
+    snapshot = _input_snapshot(
+        declaration, content_hash=content_hash, warnings_count=warnings_count,
+        context=None, policy_version="", policy_hash=NO_POLICY_HASH, daily_limit=0,
+        auto_approved_today=0, workspace_fingerprint=fingerprint,
+        write_auto_granted=write_auto_granted,
+    )
+    edge_floor = requires_human_edge_review(declaration)
     return RoutingAssessment(
         decision=RoutingDecision.QUEUE,
-        rule=(
-            "floor:explicit_edge_human_review_required"
-            if requires_human_edge_review(declaration) else "no_policy"),
-        reason_codes=(
-            ("explicit_edge_human_review_required", "policy_missing")
-            if requires_human_edge_review(declaration)
-            else ("policy_missing",)
-        ),
+        rule="floor:explicit_edge_human_review_required" if edge_floor else "no_policy",
+        reason_codes=("explicit_edge_human_review_required", "policy_missing") if edge_floor else ("policy_missing",),
         policy_hash=NO_POLICY_HASH,
         content_hash=content_hash,
         input_snapshot=snapshot,
@@ -1735,6 +1437,43 @@ def _reject_audit_constant(value: str):
     raise ValueError(f"non-standard JSON constant {value!r}")
 
 
+_AUDIT_STRING_FIELDS = {
+    "propose": ("declaration",),
+    "route": ("policy_hash", "decision", "rule", "content_hash",
+              "assessment_hash"),
+    "approve": ("by", "into", "declaration"),
+    "reject": ("by",),
+    "no_op": ("attempt_id", "duplicate_of", "existing_status",
+              "declaration", "policy_hash", "rule", "content_hash",
+              "assessment_hash"),
+    "route_fallback": ("policy_hash", "original_rule", "content_hash",
+                       "assessment_hash", "eligible_assessment_hash"),
+    "digest": ("cursor_source",),
+    "post_review": ("by", "verdict", "assessment_hash"),
+}
+_AUDIT_OTHER_FIELDS = {
+    "route": ("reason_codes", "assessment"),
+    "no_op": ("reason_codes", "assessment"),
+    "approve": ("forced",),
+    "route_fallback": ("reason_codes",),
+    "digest": ("counts",),
+}
+_AUDIT_REQUIRED_FIELDS = {
+    action: frozenset(names).union(_AUDIT_OTHER_FIELDS.get(action, ()))
+    for action, names in _AUDIT_STRING_FIELDS.items()
+}
+
+
+def _audit_entry(action, proposal_id, stamp, details):
+    overlap = AUDIT_BASE_RESERVED.intersection(details)
+    if overlap:
+        raise ValueError("audit details cannot override reserved field(s): " + ", ".join(sorted(overlap)))
+    entry = {"ts": stamp, "action": action, "proposal_id": proposal_id}
+    entry.update({k: v for k, v in details.items() if v not in ("", None)})
+    _validate_audit_entry(entry)
+    return entry
+
+
 def _validate_audit_entry(entry: object) -> None:
     if not isinstance(entry, dict):
         raise ValueError("audit entry must be an object")
@@ -1742,9 +1481,7 @@ def _validate_audit_entry(entry: object) -> None:
     if missing:
         raise ValueError(
             "audit entry is missing field(s): " + ", ".join(sorted(missing)))
-    if (not isinstance(entry["ts"], str)
-            or not isinstance(entry["action"], str)
-            or not isinstance(entry["proposal_id"], str)):
+    if any(not isinstance(entry[key], str) for key in ("ts", "action", "proposal_id")):
         raise ValueError("audit ts, action, and proposal_id must be strings")
     if not entry["ts"] or not _one_line(entry["action"]):
         raise ValueError("audit ts and action must be non-empty")
@@ -1758,48 +1495,16 @@ def _validate_audit_entry(entry: object) -> None:
     if action not in AUDIT_ACTIONS:
         raise ValueError(f"unknown audit action {action!r}")
 
-    required = {
-        "propose": {"declaration"},
-        "route": {
-            "policy_hash", "decision", "rule", "reason_codes",
-            "content_hash", "assessment_hash", "assessment",
-        },
-        "approve": {"by", "into", "declaration", "forced"},
-        "reject": {"by"},
-        "no_op": {
-            "attempt_id", "duplicate_of", "existing_status", "declaration",
-            "policy_hash", "rule", "reason_codes", "content_hash",
-            "assessment_hash", "assessment",
-        },
-        "route_fallback": {
-            "policy_hash", "original_rule", "reason_codes", "content_hash",
-            "assessment_hash", "eligible_assessment_hash",
-        },
-        "digest": {"cursor_source", "counts"},
-        "post_review": {"by", "verdict", "assessment_hash"},
-    }[action]
+    string_fields = _AUDIT_STRING_FIELDS[action]
+    required = _AUDIT_REQUIRED_FIELDS[action]
     missing_action = required - set(entry)
     if missing_action:
         raise ValueError(
             f"{action} audit is missing field(s): "
             + ", ".join(sorted(missing_action)))
 
-    if action != "digest" and action != "no_op" and not entry["proposal_id"]:
+    if action not in ("digest", "no_op") and not entry["proposal_id"]:
         raise ValueError(f"{action} audit requires a proposal_id")
-    string_fields = {
-        "propose": ("declaration",),
-        "route": ("policy_hash", "decision", "rule", "content_hash",
-                  "assessment_hash"),
-        "approve": ("by", "into", "declaration"),
-        "reject": ("by",),
-        "no_op": ("attempt_id", "duplicate_of", "existing_status",
-                  "declaration", "policy_hash", "rule", "content_hash",
-                  "assessment_hash"),
-        "route_fallback": ("policy_hash", "original_rule", "content_hash",
-                           "assessment_hash", "eligible_assessment_hash"),
-        "digest": ("cursor_source",),
-        "post_review": ("by", "verdict", "assessment_hash"),
-    }[action]
     for field_name in string_fields:
         value = entry.get(field_name)
         if not isinstance(value, str) or not value:
@@ -1818,21 +1523,17 @@ def _validate_audit_entry(entry: object) -> None:
         if entry["verdict"] not in {"confirm", "flag"}:
             raise ValueError("post_review audit verdict must be 'confirm' or 'flag'")
     if action in {"route", "no_op", "route_fallback"}:
-        for field_name in ("reason_codes",):
-            _require_string_list(
-                entry[field_name], action, field_name,
-                allow_empty=(action == "route"))
+        _require_string_list(entry["reason_codes"], action, "reason_codes", allow_empty=(action == "route"))
     if action == "route":
         if entry["decision"] not in {"auto_approve", "queue"}:
             raise ValueError("route audit decision must be auto_approve or queue")
+    if action in {"route", "no_op"}:
         if not isinstance(entry["assessment"], dict):
-            raise ValueError("route audit assessment must be an object")
+            raise ValueError(f"{action} audit assessment must be an object")
         _validate_assessment_binding(
-            entry,
-            entry["assessment"],
-            action="route",
-            allowed_decisions={"auto_approve", "queue"},
-        )
+            entry, entry["assessment"], action=action,
+            allowed_decisions={"no_op"} if action == "no_op" else {"auto_approve", "queue"})
+    if action == "route":
         eligible_core = {
             "eligible_route", "eligible_assessment_hash", "eligible_assessment",
         }
@@ -1865,15 +1566,6 @@ def _validate_audit_entry(entry: object) -> None:
             _require_string_list(
                 entry["eligible_reason_codes"], action,
                 "eligible_reason_codes", allow_empty=True)
-    if action == "no_op":
-        if not isinstance(entry["assessment"], dict):
-            raise ValueError("no_op audit assessment must be an object")
-        _validate_assessment_binding(
-            entry,
-            entry["assessment"],
-            action="no_op",
-            allowed_decisions={"no_op"},
-        )
     if action == "approve" and not isinstance(entry["forced"], bool):
         raise ValueError("approve audit forced must be a boolean")
     if action == "digest" and not isinstance(entry["counts"], dict):
@@ -1895,18 +1587,15 @@ def _validate_assessment_binding(
     allowed_decisions: set,
     envelope_prefix: str = "",
 ) -> None:
-    allowed_fields = {
-        "decision", "rule", "reason_codes", "policy_hash", "content_hash",
-        "input_snapshot", "tier", "sample_bucket", "assessment_hash",
-    }
-    unknown = sorted(set(assessment) - allowed_fields)
-    if unknown:
-        raise ValueError(
-            f"{action} assessment has unknown field(s): {', '.join(unknown)}")
     required = {
         "decision", "rule", "reason_codes", "policy_hash", "content_hash",
         "input_snapshot",
     }
+    allowed_fields = required | {"tier", "sample_bucket", "assessment_hash"}
+    unknown = sorted(set(assessment) - allowed_fields)
+    if unknown:
+        raise ValueError(
+            f"{action} assessment has unknown field(s): {', '.join(unknown)}")
     missing = sorted(required - set(assessment))
     if missing:
         raise ValueError(
@@ -1918,10 +1607,8 @@ def _validate_assessment_binding(
     _require_string_list(
         assessment["reason_codes"], action, "assessment.reason_codes",
         allow_empty=(action.startswith("route")))
-    _require_sha256(
-        assessment["policy_hash"], action, "assessment.policy_hash")
-    _require_sha256(
-        assessment["content_hash"], action, "assessment.content_hash")
+    for key in ("policy_hash", "content_hash"):
+        _require_sha256(assessment[key], action, "assessment." + key)
     if not isinstance(assessment["input_snapshot"], dict):
         raise ValueError(f"{action} assessment input_snapshot must be an object")
     if ("tier" in assessment
@@ -1947,36 +1634,22 @@ def _validate_assessment_binding(
         envelope_prefix + "reason_codes": "reason_codes",
     }
     if not envelope_prefix:
-        field_pairs.update({
-            "decision": "decision",
-            "rule": "rule",
-            "reason_codes": "reason_codes",
-            "policy_hash": "policy_hash",
-            "content_hash": "content_hash",
-        })
+        field_pairs.update((key, key) for key in ("decision", "policy_hash", "content_hash"))
     for envelope_field, assessment_field in field_pairs.items():
         if (envelope_field in envelope
                 and envelope[envelope_field] != assessment[assessment_field]):
             raise ValueError(
                 f"{action} envelope {envelope_field} does not match assessment")
     if envelope_prefix:
-        if assessment["policy_hash"] != envelope.get("policy_hash"):
-            raise ValueError(
-                f"{action} assessment policy_hash does not match route envelope")
-        if assessment["content_hash"] != envelope.get("content_hash"):
-            raise ValueError(
-                f"{action} assessment content_hash does not match route envelope")
-    if (not envelope_prefix and "input_snapshot" in envelope
-            and envelope["input_snapshot"] != assessment["input_snapshot"]):
-        raise ValueError(
-            f"{action} envelope input_snapshot does not match assessment")
-    if not envelope_prefix:
-        for optional_field in ("tier", "sample_bucket"):
-            if (optional_field in envelope or optional_field in assessment):
-                if envelope.get(optional_field) != assessment.get(optional_field):
-                    raise ValueError(
-                        f"{action} envelope {optional_field} "
-                        "does not match assessment")
+        for key in ("policy_hash", "content_hash"):
+            if assessment[key] != envelope.get(key):
+                raise ValueError(f"{action} assessment {key} does not match route envelope")
+    else:
+        if "input_snapshot" in envelope and envelope["input_snapshot"] != assessment["input_snapshot"]:
+            raise ValueError(f"{action} envelope input_snapshot does not match assessment")
+        for key in ("tier", "sample_bucket"):
+            if envelope.get(key) != assessment.get(key):
+                raise ValueError(f"{action} envelope {key} does not match assessment")
 
 
 def _canonical_assessment_hash(assessment: Mapping[str, object]) -> str:
@@ -1987,16 +1660,7 @@ def _canonical_assessment_hash(assessment: Mapping[str, object]) -> str:
         key: value for key, value in assessment.items()
         if key != "assessment_hash"
     }
-    try:
-        canonical = json.dumps(
-            base,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        )
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"assessment is not canonical JSON data: {exc}") from exc
+    canonical = _canonical_json(base, subject="assessment")
     calculated = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     if embedded is not None and embedded != calculated:
         raise ValueError(
@@ -2030,20 +1694,21 @@ def _invoke_evidence_verifier(
     if verifier is None:
         return EvidenceVerification.unverified(
             "evidence_verifier_unavailable", evidence=evidence)
+    return _verification_result(
+        evidence, lambda: verifier(evidence, workspace_paths), lambda: _callable_name(verifier))
+
+
+def _verification_result(evidence, invoke, verifier_name):
+    """Convert a failed or invalid host callback to an unverified attestation."""
+    def unverified(reason):
+        return EvidenceVerification.unverified(reason, verifier=verifier_name(), evidence=evidence)
+
     try:
-        proof = verifier(evidence, workspace_paths)
+        proof = invoke()
     except Exception:
-        return EvidenceVerification.unverified(
-            "evidence_verifier_exception",
-            verifier=_callable_name(verifier),
-            evidence=evidence,
-        )
+        return unverified("evidence_verifier_exception")
     if not isinstance(proof, EvidenceVerification):
-        return EvidenceVerification.unverified(
-            "evidence_verifier_invalid_result",
-            verifier=_callable_name(verifier),
-            evidence=evidence,
-        )
+        return unverified("evidence_verifier_invalid_result")
     return proof
 
 
@@ -2059,6 +1724,20 @@ def _evidence_verification_matches(
         and actual.quote_digest == expected.quote_digest
         and actual.evidence_digest == expected.evidence_digest
     )
+
+
+def _automatic_route_reservation_ids(
+    entries: Sequence[dict], day: str,
+) -> set:
+    """Replay the same route reservations used by ReviewStore's daily quota."""
+    return {
+        str(entry.get("proposal_id", ""))
+        for entry in entries
+        if str(entry.get("ts", ""))[:10] == day
+        and entry.get("action") == "route"
+        and entry.get("decision") == "auto_approve"
+        and entry.get("proposal_id")
+    }
 
 
 def _callable_name(value: object) -> str:
@@ -2117,23 +1796,24 @@ def workspace_fingerprint(
     ws = workspace or Workspace.load(paths)
     roots: List[str] = []
     files = set()
+    bindings = SourceBindings()
     for path in paths:
         root = path if os.path.isdir(path) else os.path.dirname(path)
         root_real = os.path.realpath(root)
         if root_real not in roots:
             roots.append(root_real)
         if os.path.isdir(path):
-            for current_root, _dirs, names in os.walk(path):
+            for current_root, _dirs, names in source_directories(path, parallel_reads=os.name == "nt"):
                 for name in names:
                     if name.endswith(".mem"):
-                        files.add(os.path.realpath(os.path.join(current_root, name)))
-        elif path.endswith(".mem"):
-            files.add(os.path.realpath(path))
+                        files.add(bindings.resolve(os.path.join(current_root, name)))
+        else:
+            files.add(bindings.resolve(path))
         manifest = os.path.join(root, "memdsl.json")
         if os.path.isfile(manifest):
-            files.add(os.path.realpath(manifest))
+            files.add(bindings.resolve(manifest))
     for schema_path in ws.registry.schema_files:
-        files.add(os.path.realpath(schema_path))
+        files.add(bindings.resolve(schema_path))
 
     entries = []
     for path in sorted(files, key=lambda item: os.path.normcase(item)):
@@ -2145,39 +1825,25 @@ def workspace_fingerprint(
             "path": _fingerprint_label(path, roots),
             "sha256": digest,
         })
-    encoded = json.dumps(
-        entries,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _fingerprint_label(path: str, roots: Sequence[str]) -> str:
-    for index, root in enumerate(roots):
-        try:
-            if os.path.commonpath([path, root]) != root:
-                continue
-        except ValueError:
-            continue
-        relative = os.path.relpath(path, root).replace(os.sep, "/")
-        return f"root-{index}/{relative}"
-    # External schemas are supported by today's manifest loader.  Hash the
-    # location label so the audit fingerprint does not expose an absolute path.
-    location = hashlib.sha256(
-        os.path.normcase(path).encode("utf-8")).hexdigest()
-    return f"external-schema/{location}"
+    entries.extend(bindings.entries(paths))
+    return _digest_json(entries)
 
 
 def _atomic_write(path: str, text: str) -> None:
     """Replace one text file atomically and durably on the same filesystem."""
+    with _atomic_output(path, prefix=".memdsl-") as handle:
+        handle.write(text)
+
+
+@contextmanager
+def _atomic_output(path: str, **temporary_options):
+    """Flush and replace only after the caller has written the complete new file."""
     directory = os.path.dirname(os.path.abspath(path)) or "."
     os.makedirs(directory, exist_ok=True)
-    fd, temp_path = tempfile.mkstemp(prefix=".memdsl-", suffix=".tmp", dir=directory)
+    fd, temp_path = tempfile.mkstemp(suffix=".tmp", dir=directory, **temporary_options)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
+            yield handle
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp_path, path)

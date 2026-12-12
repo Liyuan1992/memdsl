@@ -13,13 +13,16 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence
 
 from memdsl.authority import current_declarations
 from memdsl.compiler import WorkspaceInput, ensure_compiled
-from memdsl.model import Declaration
-from memdsl.view import ResolvedView
+from memdsl.lexical import query_terms
+from memdsl.model import _declaration_fields, Declaration
+from memdsl.view import ResolvedView, _readable, resolve_view
 
 
 VERDICTS = ("allow", "block", "needs_review")
@@ -30,7 +33,6 @@ GUARD_MATCH_FIELDS = (
     "require_any",
     "require_regex",
 )
-_WORD_RE = re.compile(r"[a-z0-9_]+")
 _STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "before", "by", "for",
     "from", "in", "is", "it", "of", "on", "or", "the", "this", "to",
@@ -64,28 +66,12 @@ def _regex_matches(text: str, patterns: Sequence[str]) -> List[str]:
 
 
 def _terms(text: str) -> set:
-    return {
-        token for token in _WORD_RE.findall(text.lower())
-        if token not in _STOPWORDS
-    }
+    return set(query_terms(text, stopwords=_STOPWORDS))
 
 
 def _decl_dict(decl: Declaration) -> dict:
-    result = {
-        "id": decl.id,
-        "type": decl.kind,
-        "kind": decl.kind,  # backward-compatible alias
-        "runtime_role": decl.runtime_role,
-        "capabilities": sorted(decl.capabilities),
-        "rule": decl.claim_text,
-        "force": decl.force,
-        "scope": decl.scope,
-        "subject": decl.subject,
-        "status": decl.status,
-        "lifecycle": decl.lifecycle,
-        "file": decl.file,
-        "line": decl.line,
-    }
+    result = _declaration_fields(decl, "id", "type", "kind", "runtime_role", "capabilities",
+                                 "rule", "force", "scope", "subject", "status", "lifecycle", "file", "line")
     if decl.evidence:
         result["evidence"] = decl.evidence
     return result
@@ -93,11 +79,7 @@ def _decl_dict(decl: Declaration) -> dict:
 
 def _ref(decl: Declaration) -> dict:
     return {
-        "id": decl.id,
-        "type": decl.kind,
-        "runtime_role": decl.runtime_role,
-        "status": decl.status,
-        "lifecycle": decl.lifecycle,
+        **_declaration_fields(decl, "id", "type", "runtime_role", "status", "lifecycle"),
         # v0.4 compatibility for clients that still read boundary_id.
         "boundary_id": decl.id,
     }
@@ -164,7 +146,8 @@ class CompliancePack:
         if self.unknowns:
             lines.extend(["", "NEEDS REVIEW"])
             for item in self.unknowns:
-                lines.append(f"- [{item['id']}] {item['reason']}")
+                source = f"[{item['id']}] " if "id" in item else ""
+                lines.append(f"- {source}{item['reason']}")
         return "\n".join(lines)
 
 
@@ -213,17 +196,12 @@ def applicable_constraints_from(
     for decl in declarations:
         if decl.runtime_role != "constraint" or decl.status != "active":
             continue
-        if decl.scope == "global":
-            selected[decl.id] = decl
-        if subject and decl.subject == subject:
-            selected[decl.id] = decl
-        if scope and decl.scope == scope:
-            selected[decl.id] = decl
-        if query_terms & _terms(decl.searchable_text()):
-            selected[decl.id] = decl
         guard = decl.fields.get("guard")
-        if isinstance(guard, dict) and _contains(
-                query, _values(guard.get("when_any"))):
+        if (decl.scope == "global"
+                or (subject and decl.subject == subject)
+                or (scope and decl.scope == scope)
+                or not query_terms.isdisjoint(_terms(decl.searchable_text()))
+                or (isinstance(guard, dict) and _contains(query, _values(guard.get("when_any"))))):
             selected[decl.id] = decl
     # Enforcement must not silently drop a rule because a retrieval-style
     # result limit was reached.
@@ -253,167 +231,125 @@ def check_compliance(
     exceptions: Optional[Sequence[str]] = None,
 ) -> CompliancePack:
     """Build a fail-safe CompliancePack for a proposed action or draft."""
-    task_text = str(task or "").strip()
-    candidate_text = str(candidate or "").strip()
-    supplied_exceptions = {
-        str(item).strip() for item in (exceptions or []) if str(item).strip()
-    }
-    source = ws if isinstance(ws, ResolvedView) else ensure_compiled(ws)
-    pack = CompliancePack(
-        task=task_text,
-        candidate=candidate_text,
+    pack = _compliance_request(task, candidate, subject, scope, exceptions)
+    pack.applicable_must = applicable_constraints(
+        ws, pack.task, pack.candidate, subject=subject, scope=scope)
+    return _evaluate_constraints(pack)
+
+
+def execute_confirmed_constraints(
+    ws_or_view,
+    task: str,
+    candidate: str,
+    *,
+    constraint_ids: Iterable[str],
+    subject: Optional[str] = None,
+    scope: Optional[str] = None,
+    asserted_exceptions: Optional[Sequence[str]] = None,
+) -> CompliancePack:
+    """Execute confirmed canonical IDs and mandatory globals in ID order.
+
+    The host supplies the applicable non-global IDs for this request and
+    handles uncertainty in their selection. Only uniquely identified, readable
+    active constraints in the authoritative lane can execute. Subject and
+    scope are recorded for audit. The same guards, triggers and declared
+    exceptions as check_compliance determine the verdict. An unavailable
+    mandatory rule contributes an anonymous unknown. A blocked view or any
+    invalid explicit ID rejects the whole request with a generic ValueError.
+    Quarantine and strict views enforce access during authority resolution.
+    A report checkout with a global superseded only by an unreadable source
+    leaves the mandatory decision incomplete.
+    """
+    error = "Confirmed constraints are unavailable for this request."
+    if (not isinstance(constraint_ids, Iterable)
+            or isinstance(constraint_ids, (str, bytes, Mapping))):
+        raise ValueError(error)
+    requested = set()
+    for item in constraint_ids:
+        if not isinstance(item, str) or not item:
+            raise ValueError(error)
+        requested.add(item)
+
+    # A single string is iterable, but its characters are not assertions.
+    if asserted_exceptions is not None and (
+        not isinstance(asserted_exceptions, Sequence)
+        or isinstance(asserted_exceptions, (str, bytes))
+        or any(not isinstance(token, str) for token in asserted_exceptions)
+    ):
+        raise ValueError("asserted_exceptions must be a sequence of exception names.")
+
+    view = (
+        ws_or_view if isinstance(ws_or_view, ResolvedView) else resolve_view(ws_or_view)
+    )
+    if view.blocked:
+        raise ValueError(error)
+    occurrences = Counter(
+        item.id
+        for lane in (view.authoritative, view.provisional, view.quarantined, view.excluded)
+        for item in lane
+    )
+    selected = {}
+    incomplete = _unavailable_global(view)
+    for item in view.authoritative:
+        if item.runtime_role != "constraint" or item.status != "active":
+            continue
+        mandatory = item.scope == "global"
+        if not mandatory and item.id not in requested:
+            continue
+        if occurrences[item.id] != 1 or not _readable(item, view.context):
+            incomplete = incomplete or mandatory
+            continue
+        selected[item.id] = item
+    if requested.difference(selected):
+        raise ValueError(error)
+    pack = _compliance_request(task, candidate, subject, scope, asserted_exceptions)
+    pack.applicable_must = [selected[key] for key in sorted(selected)]
+    if incomplete:
+        pack.unknowns.append({"reason": "A mandatory constraint could not be evaluated."})
+    return _evaluate_constraints(pack)
+
+
+def _unavailable_global(view: ResolvedView) -> bool:
+    def mandatory(item: Declaration) -> bool:
+        return (item.scope == "global" and item.status == "active"
+                and item.runtime_role == "constraint")
+
+    if any(mandatory(item) for lane in (view.unauthorized, view.quarantined) for item in lane):
+        return True
+    if view.enforcement_active:
+        return False
+
+    # Report authority uses all source revisions, regardless of their readers.
+    # An active global can be absent solely because of an unreadable revision.
+    superseded = {item.id for item in view.excluded if mandatory(item)}
+    if superseded and view.compiled is not None:
+        for edge in view.compiled.authoritative_supersedes:
+            if edge.target_id in superseded:
+                source = view.compiled.resolved_by_id[edge.source_id]
+                if _readable(source, view.context):
+                    superseded.discard(edge.target_id)
+    return bool(superseded)
+
+
+def _compliance_request(task, candidate, subject, scope, exceptions) -> CompliancePack:
+    return CompliancePack(
+        task=str(task or "").strip(),
+        candidate=str(candidate or "").strip(),
         subject=str(subject or ""),
         scope=str(scope or ""),
-        asserted_exceptions=sorted(supplied_exceptions),
+        asserted_exceptions=sorted({
+            str(item).strip() for item in (exceptions or []) if str(item).strip()
+        }),
     )
-    pack.applicable_must = applicable_constraints(
-        source, task_text, candidate_text, subject=subject, scope=scope)
 
-    combined = "\n".join(part for part in (task_text, candidate_text) if part)
+
+def _evaluate_constraints(pack: CompliancePack) -> CompliancePack:
+    exceptions = set(pack.asserted_exceptions)
+    combined = "\n".join(part for part in (pack.task, pack.candidate) if part)
     for decl in pack.applicable_must:
         ref = _ref(decl)
-        declared_exceptions = set(_values(decl.fields.get("exceptions")))
-        applied = sorted(declared_exceptions & supplied_exceptions)
-        guard = decl.fields.get("guard")
-        if not isinstance(guard, dict):
-            if applied:
-                pack.exceptions_applied.append({
-                    **ref,
-                    "exceptions": applied,
-                    "rule": decl.claim_text,
-                })
-                pack.evaluated.append({
-                    **ref,
-                    "status": "exception_applied",
-                })
-                continue
-            pack.unknowns.append({
-                **ref,
-                "reason": "constraint has no executable guard",
-                "rule": decl.claim_text,
-            })
-            pack.evaluated.append({
-                **ref,
-                "status": "needs_review",
-            })
-            continue
-
-        when_patterns = _values(guard.get("when_any"))
-        when_matches = _contains(combined, when_patterns)
-        if when_patterns and not when_matches:
-            pack.evaluated.append({
-                **ref,
-                "status": "not_triggered",
-            })
-            continue
-
-        if applied:
-            pack.exceptions_applied.append({
-                **ref,
-                "exceptions": applied,
-                "rule": decl.claim_text,
-            })
-            pack.evaluated.append({
-                **ref,
-                "status": "exception_applied",
-            })
-            continue
-
-        if not (decl.has_capability("enforceable")
-                and decl.has_capability("guardable")):
-            pack.unknowns.append({
-                **ref,
-                "reason": (
-                    f"memory type '{decl.kind}' is a constraint but does not "
-                    "declare enforceable + guardable capabilities"),
-                "rule": decl.claim_text,
-            })
-            pack.evaluated.append({
-                **ref,
-                "status": "needs_review",
-            })
-            continue
-
-        invalid_regex = []
-        for field_name in ("deny_regex", "require_regex"):
-            for pattern in _values(guard.get(field_name)):
-                try:
-                    re.compile(pattern)
-                except re.error as exc:
-                    invalid_regex.append(f"{field_name}={pattern!r}: {exc}")
-        if invalid_regex:
-            pack.unknowns.append({
-                **ref,
-                "reason": "invalid guard regex: " + "; ".join(invalid_regex),
-                "rule": decl.claim_text,
-            })
-            pack.evaluated.append({
-                **ref,
-                "status": "needs_review",
-            })
-            continue
-
-        deny_matches = _contains(candidate_text, _values(guard.get("deny_any")))
-        deny_regex_matches = _regex_matches(
-            candidate_text, _values(guard.get("deny_regex")))
-        require_any = _values(guard.get("require_any"))
-        require_any_matches = _contains(candidate_text, require_any)
-        require_regex = _values(guard.get("require_regex"))
-        require_regex_matches = _regex_matches(candidate_text, require_regex)
-        actionable = bool(
-            _values(guard.get("deny_any"))
-            or _values(guard.get("deny_regex"))
-            or require_any
-            or require_regex
-        )
-        if not actionable:
-            pack.unknowns.append({
-                **ref,
-                "reason": "guard has no deny or require condition",
-                "rule": decl.claim_text,
-            })
-            pack.evaluated.append({
-                **ref,
-                "status": "needs_review",
-            })
-            continue
-
-        reasons: List[str] = []
-        matched: List[str] = []
-        if deny_matches:
-            reasons.append("candidate contains a denied phrase")
-            matched.extend(deny_matches)
-        if deny_regex_matches:
-            reasons.append("candidate matches a denied pattern")
-            matched.extend(deny_regex_matches)
-        if require_any and not require_any_matches:
-            reasons.append("candidate is missing a required phrase")
-            matched.extend(require_any)
-        if require_regex and not require_regex_matches:
-            reasons.append("candidate is missing a required pattern")
-            matched.extend(require_regex)
-
-        if reasons:
-            finding = {
-                **ref,
-                "rule": decl.claim_text,
-                "reason": "; ".join(reasons),
-                "matched": sorted(set(matched)),
-                "file": decl.file,
-                "line": decl.line,
-            }
-            if decl.evidence:
-                finding["evidence"] = decl.evidence
-            pack.violations.append(finding)
-            pack.evaluated.append({
-                **ref,
-                "status": "violated",
-            })
-        else:
-            pack.evaluated.append({
-                **ref,
-                "status": "passed",
-            })
+        status = _evaluate_guard(pack, decl, ref, exceptions, combined)
+        pack.evaluated.append({**ref, "status": status})
 
     if pack.violations:
         pack.verdict = "block"
@@ -422,3 +358,74 @@ def check_compliance(
     else:
         pack.verdict = "allow"
     return pack
+
+
+def _evaluate_guard(pack, decl, ref, supplied_exceptions, combined) -> str:
+    applied = sorted(set(_values(decl.fields.get("exceptions"))) & supplied_exceptions)
+    guard = decl.fields.get("guard")
+    if isinstance(guard, dict):
+        when = _values(guard.get("when_any"))
+        if when and not _contains(combined, when):
+            return "not_triggered"
+
+    if applied:
+        pack.exceptions_applied.append({**ref, "exceptions": applied, "rule": decl.claim_text})
+        return "exception_applied"
+
+    def needs_review(reason):
+        pack.unknowns.append({**ref, "reason": reason, "rule": decl.claim_text})
+        return "needs_review"
+
+    if not isinstance(guard, dict):
+        return needs_review("constraint has no executable guard")
+    if not (decl.has_capability("enforceable") and decl.has_capability("guardable")):
+        return needs_review(f"memory type '{decl.kind}' is a constraint but does not "
+                            "declare enforceable + guardable capabilities")
+
+    invalid_regex = []
+    for field in ("deny_regex", "require_regex"):
+        for pattern in _values(guard.get(field)):
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                invalid_regex.append(f"{field}={pattern!r}: {exc}")
+    if invalid_regex:
+        return needs_review("invalid guard regex: " + "; ".join(invalid_regex))
+
+    reasons = []
+    matched = set()
+    actionable = False
+    for field, matcher, required, reason in _GUARD_CONDITIONS:
+        patterns = _values(guard.get(field))
+        if not patterns:
+            continue
+        actionable = True
+        hits = matcher(pack.candidate, patterns)
+        if (required and not hits) or (not required and hits):
+            reasons.append(reason)
+            matched.update(patterns if required else hits)
+    if not actionable:
+        return needs_review("guard has no deny or require condition")
+    if not reasons:
+        return "passed"
+
+    finding = {
+        **ref,
+        "rule": decl.claim_text,
+        "reason": "; ".join(reasons),
+        "matched": sorted(matched),
+        "file": decl.file,
+        "line": decl.line,
+    }
+    if decl.evidence:
+        finding["evidence"] = decl.evidence
+    pack.violations.append(finding)
+    return "violated"
+
+
+_GUARD_CONDITIONS = (
+    ("deny_any", _contains, False, "candidate contains a denied phrase"),
+    ("deny_regex", _regex_matches, False, "candidate matches a denied pattern"),
+    ("require_any", _contains, True, "candidate is missing a required phrase"),
+    ("require_regex", _regex_matches, True, "candidate is missing a required pattern"),
+)

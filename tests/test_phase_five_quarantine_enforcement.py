@@ -434,6 +434,34 @@ state expired.item {
     assert enforced.reasons_for(enforced.excluded[0]) == ("expired",)
 
 
+@pytest.mark.parametrize("mode", ["report", "quarantine", "strict"])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("padding", ["", " ", "\u3000"])
+def test_valid_until_uses_the_same_date_for_lint_and_serving(mode, nested, padding):
+    from memdsl.linter import lint
+    from memdsl.query import build_resolved_evidence_pack
+
+    end = dt.date(2032, 2, 29)
+    fields = f'as_of: {end} valid_until: "{padding}{end}{padding}"'
+    if nested:
+        fields = "lifecycle { " + fields + " }"
+    source = f'''state inventory {{
+        claim: "Cobalt"
+        {fields}
+        evidence {{ source: synthetic quote: "Fictional count." }}
+    }}'''
+    compiled = compile_workspace(_workspace(source, mode=mode))
+    for day in (end - dt.timedelta(days=1), end, end + dt.timedelta(days=1)):
+        diagnostics = {d.code for d in lint(compiled, today=day)}
+        assert "invalid_lifecycle_date" not in diagnostics
+        assert ("stale_state" in diagnostics) == (day > end)
+        view = resolve_view(compiled, ViewContext(compiled.source_fingerprint, day, enforcement_mode=mode))
+        expected = [] if mode != "report" and day > end else ["state:inventory"]
+        assert _ids(view.authoritative) == expected
+        pack = build_resolved_evidence_pack(view, "cobalt")
+        assert [hit.declaration.id for hit in pack.context] == expected
+
+
 @pytest.mark.parametrize(("source", "bad_id", "code"), [
     (
         'mystery broken.item { claim: "Synthetic unknown type." }',

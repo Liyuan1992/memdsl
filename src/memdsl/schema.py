@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+from functools import partial as _partial
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -47,6 +48,21 @@ ENFORCEMENT_MODES = frozenset({"report", "quarantine", "strict"})
 
 class SchemaError(ValueError):
     """Raised when a workspace manifest or memory type schema is invalid."""
+
+
+def _schema_text(value):
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _schema_entries(entries, namespace, path, kind, name_label):
+    """Qualify each name immediately before registering its descriptor."""
+    for key, raw in entries.items():
+        if not isinstance(raw, dict):
+            raise SchemaError(f"{path}: {kind} {key!r} must be an object")
+        name = str(key).strip()
+        if not name:
+            raise SchemaError(f"{path}: {name_label} name cannot be empty")
+        yield name if "." in name else f"{namespace}.{name}", raw
 
 
 def _strings(value, field_name: str) -> Tuple[str, ...]:
@@ -143,13 +159,9 @@ class TypeDescriptor:
 
     @property
     def allowed_fields(self) -> frozenset:
-        referenced = (
-            set(self.required_fields)
-            | set(self.optional_fields)
-            | set(self.claim_fields)
-            | set(self.search_fields)
-            | set(self.defaults)
-        )
+        referenced = set().union(
+            self.required_fields, self.optional_fields, self.claim_fields,
+            self.search_fields, self.defaults)
         if self.role_field:
             referenced.add(self.role_field)
         return UNIVERSAL_FIELDS | frozenset(referenced)
@@ -213,10 +225,10 @@ def standard_edge_relation_descriptors() -> List[EdgeRelationDescriptor]:
         EdgeRelationDescriptor(
             name=name,
             stability="experimental",
-            description=descriptions[name],
+            description=description,
             source="<builtin:memdsl.explicit-edge@1>",
         )
-        for name in ("supports", "depends_on", "supersedes", "contradicts")
+        for name, description in descriptions.items()
     ]
 
 
@@ -277,21 +289,9 @@ class TypeRegistry:
 
     def load_schema(self, path: str) -> List[TypeDescriptor]:
         absolute = os.path.abspath(path)
-        try:
-            with open(absolute, "r", encoding="utf-8") as handle:
-                payload = json.load(handle)
-        except json.JSONDecodeError as exc:
-            raise SchemaError(f"{absolute}: invalid JSON: {exc}") from exc
-        except OSError as exc:
-            raise SchemaError(f"cannot read schema {absolute}: {exc}") from exc
-        if not isinstance(payload, dict):
-            raise SchemaError(f"{absolute}: schema root must be an object")
-        raw_schema_name = payload.get("name", "")
-        raw_schema_version = payload.get("version", "")
-        schema_name = raw_schema_name.strip() if isinstance(raw_schema_name, str) else ""
-        schema_version = (
-            raw_schema_version.strip()
-            if isinstance(raw_schema_version, str) else "")
+        payload = _read_object(absolute, "schema")
+        schema_name = _schema_text(payload.get("name"))
+        schema_version = _schema_text(payload.get("version"))
         raw_types = payload.get("types")
         raw_relations = payload.get("relations", {})
         if (
@@ -304,13 +304,8 @@ class TypeRegistry:
                 f"{absolute}: schema requires name, version, and object-valued "
                 "types/relations")
         loaded: List[TypeDescriptor] = []
-        for local_name, raw in raw_types.items():
-            if not isinstance(raw, dict):
-                raise SchemaError(f"{absolute}: type {local_name!r} must be an object")
-            local = str(local_name).strip()
-            if not local:
-                raise SchemaError(f"{absolute}: memory type name cannot be empty")
-            full_name = local if "." in local else f"{schema_name}.{local}"
+        for full_name, raw in _schema_entries(
+                raw_types, schema_name, absolute, "type", "memory type"):
             defaults = raw.get("defaults", {})
             role_map = raw.get("role_map", {})
             diagnostic_codes = raw.get("diagnostic_codes", {})
@@ -330,22 +325,19 @@ class TypeRegistry:
             if not isinstance(allow_extra_fields, bool):
                 raise SchemaError(
                     f"{absolute}: {full_name}.allow_extra_fields must be a boolean")
+            def string_list(key, default=None):
+                return _strings(raw.get(key, default), f"{full_name}.{key}")
+
             descriptor = TypeDescriptor(
                 name=full_name,
                 runtime_role=runtime_role.strip(),
-                required_fields=_strings(
-                    raw.get("required_fields", []), f"{full_name}.required_fields"),
-                optional_fields=_strings(
-                    raw.get("optional_fields", []), f"{full_name}.optional_fields"),
-                claim_fields=_strings(
-                    raw.get("claim_fields", ["claim"]), f"{full_name}.claim_fields"),
-                search_fields=_strings(
-                    raw.get("search_fields", []), f"{full_name}.search_fields"),
-                capabilities=frozenset(_strings(
-                    raw.get("capabilities", []), f"{full_name}.capabilities")),
+                required_fields=string_list("required_fields"),
+                optional_fields=string_list("optional_fields"),
+                claim_fields=string_list("claim_fields", ["claim"]),
+                search_fields=string_list("search_fields"),
+                capabilities=frozenset(string_list("capabilities")),
                 defaults=dict(defaults),
-                allowed_forces=_strings(
-                    raw.get("allowed_forces", []), f"{full_name}.allowed_forces"),
+                allowed_forces=string_list("allowed_forces"),
                 role_field=role_field.strip(),
                 role_map=_string_mapping(role_map, f"{full_name}.role_map"),
                 diagnostic_codes=_string_mapping(
@@ -357,14 +349,8 @@ class TypeRegistry:
             )
             self.register(descriptor)
             loaded.append(descriptor)
-        for local_name, raw in raw_relations.items():
-            if not isinstance(raw, dict):
-                raise SchemaError(
-                    f"{absolute}: relation {local_name!r} must be an object")
-            local = str(local_name).strip()
-            if not local:
-                raise SchemaError(f"{absolute}: edge relation name cannot be empty")
-            full_name = local if "." in local else f"{schema_name}.{local}"
+        for full_name, raw in _schema_entries(
+                raw_relations, schema_name, absolute, "relation", "edge relation"):
             stability = raw.get("stability", "extension")
             description = raw.get("description", "")
             if not isinstance(stability, str) or not isinstance(description, str):
@@ -391,37 +377,6 @@ class TypeRegistry:
         return registry
 
 
-def _standard(
-    name: str,
-    role: str,
-    *,
-    required: Sequence[str] = (),
-    optional: Sequence[str] = (),
-    claim_fields: Sequence[str] = ("claim",),
-    capabilities: Sequence[str] = ("searchable",),
-    allowed_forces: Sequence[str] = (),
-    role_field: str = "",
-    role_map: Optional[Mapping[str, str]] = None,
-    diagnostic_codes: Optional[Mapping[str, str]] = None,
-) -> TypeDescriptor:
-    return TypeDescriptor(
-        name=name,
-        runtime_role=role,
-        required_fields=tuple(required),
-        optional_fields=tuple(optional),
-        claim_fields=tuple(claim_fields),
-        capabilities=frozenset(capabilities),
-        allowed_forces=tuple(allowed_forces),
-        role_field=role_field,
-        role_map=dict(role_map or {}),
-        diagnostic_codes=dict(diagnostic_codes or {}),
-        allow_extra_fields=True,
-        schema_name="memdsl.standard",
-        schema_version="1",
-        source="<builtin:memdsl.standard@1>",
-    )
-
-
 def _descriptor_contract(descriptor: TypeDescriptor) -> tuple:
     """Comparable schema contract excluding file provenance."""
     return (
@@ -445,47 +400,66 @@ def _descriptor_contract(descriptor: TypeDescriptor) -> tuple:
 
 def standard_type_descriptors() -> List[TypeDescriptor]:
     """Backward-compatible standard type pack for pre-v0.5 workspaces."""
-    evidence = ("requires_evidence", "searchable")
+    standard = _partial(
+        TypeDescriptor, capabilities=frozenset({"searchable"}), schema_name="memdsl.standard",
+        schema_version="1", source="<builtin:memdsl.standard@1>",
+    )
+    evidence = frozenset({"requires_evidence", "searchable"})
     return [
-        _standard("entity", "symbol", capabilities=("symbol",)),
-        _standard("fact", "assertion", required=("evidence",), capabilities=evidence),
-        _standard(
-            "preference", "assertion", required=("evidence",),
+        standard("entity", "symbol", capabilities=frozenset({"symbol"})),
+        standard("fact", "assertion", required_fields=("evidence",), capabilities=evidence),
+        standard(
+            "preference", "assertion", required_fields=("evidence",),
             capabilities=evidence, allowed_forces=("advisory", "strong"),
             role_field="force", role_map={"strong": "guidance"}),
-        _standard(
-            "boundary", "constraint", required=("evidence",),
+        standard(
+            "boundary", "constraint", required_fields=("evidence",),
             claim_fields=("rule", "claim"),
-            capabilities=(
+            capabilities=frozenset({
                 "requires_evidence", "searchable", "enforceable", "guardable",
-                "exceptions_recommended"),
+                "exceptions_recommended"}),
             allowed_forces=("hard",),
             diagnostic_codes={
                 "exceptions_recommended": "boundary_without_exception"}),
-        _standard(
-            "principle", "guidance", required=("evidence",), capabilities=evidence),
-        _standard(
-            "decision", "assertion", required=("evidence",),
+        standard(
+            "principle", "guidance", required_fields=("evidence",), capabilities=evidence),
+        standard(
+            "decision", "assertion", required_fields=("evidence",),
             claim_fields=("decision", "claim"), capabilities=evidence),
-        _standard(
-            "state", "assertion", required=("evidence",),
+        standard(
+            "state", "assertion", required_fields=("evidence",),
             claim_fields=("claim", "summary"),
-            capabilities=("requires_evidence", "searchable", "temporal"),
+            capabilities=frozenset({"requires_evidence", "searchable", "temporal"}),
             diagnostic_codes={"stale": "stale_state"}),
-        _standard(
-            "open_issue", "question", required=("next_action",),
-            capabilities=("searchable",)),
-        _standard("goal", "assertion", capabilities=("searchable",)),
-        _standard("relationship", "assertion", capabilities=("searchable",)),
-        _standard("skill", "assertion", capabilities=("searchable",)),
-        _standard("lesson", "assertion", capabilities=("searchable",)),
-        _standard("behavior_event", "assertion", capabilities=("searchable",)),
-        _standard("behavior_pattern", "assertion", capabilities=("searchable",)),
-        _standard("habit", "assertion", capabilities=("searchable",)),
-        _standard("personhood_signal", "assertion", capabilities=("searchable",)),
-        _standard("counter_evidence", "assertion", capabilities=("searchable",)),
-        _standard("motive_hypothesis", "assertion", capabilities=("searchable",)),
+        standard(
+            "open_issue", "question", required_fields=("next_action",)),
+        *(standard(name, "assertion") for name in (
+            "goal", "relationship", "skill", "lesson", "behavior_event", "behavior_pattern",
+            "habit", "personhood_signal", "counter_evidence", "motive_hypothesis")),
     ]
+
+
+def _read_object(path, kind):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except json.JSONDecodeError as exc:
+        raise SchemaError(f"{path}: invalid JSON: {exc}") from exc
+    except OSError as exc:
+        raise SchemaError(f"cannot read {kind} {path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise SchemaError(f"{path}: {kind} root must be an object")
+    return payload
+
+
+def _manifest_option(path, payload, section, key, type_error, *, default=None):
+    value = payload.get(section, {} if default is not None else None)
+    if not isinstance(value, dict):
+        raise SchemaError(f"{path}: {type_error}")
+    unknown = sorted(set(value) - {key})
+    if unknown:
+        raise SchemaError(f"{path}: {section} has unknown field(s): {', '.join(unknown)}")
+    return value.get(key, default)
 
 
 def registry_for_paths(paths: Iterable[str]) -> TypeRegistry:
@@ -500,15 +474,7 @@ def registry_for_paths(paths: Iterable[str]) -> TypeRegistry:
             manifests.append(manifest)
     manifest_contract: Optional[Tuple[str, str, str, bool]] = None
     for manifest in sorted(manifests):
-        try:
-            with open(manifest, "r", encoding="utf-8") as handle:
-                payload = json.load(handle)
-        except json.JSONDecodeError as exc:
-            raise SchemaError(f"{manifest}: invalid JSON: {exc}") from exc
-        except OSError as exc:
-            raise SchemaError(f"cannot read manifest {manifest}: {exc}") from exc
-        if not isinstance(payload, dict):
-            raise SchemaError(f"{manifest}: manifest root must be an object")
+        payload = _read_object(manifest, "manifest")
         manifest_version = payload.get("schema_version")
         if manifest_version not in WORKSPACE_SCHEMA_VERSIONS:
             raise SchemaError(
@@ -536,45 +502,25 @@ def registry_for_paths(paths: Iterable[str]) -> TypeRegistry:
                 raise SchemaError(
                     f"{manifest}: {manifest_version} has unknown field(s): "
                     f"{', '.join(unknown)}")
-            linking = payload.get("linking")
-            if not isinstance(linking, dict):
-                raise SchemaError(
-                    f"{manifest}: memdsl.workspace.v2 requires object-valued linking")
-            unknown_linking = sorted(set(linking) - {"visibility"})
-            if unknown_linking:
-                raise SchemaError(
-                    f"{manifest}: linking has unknown field(s): "
-                    f"{', '.join(unknown_linking)}")
-            linking_visibility = linking.get("visibility")
+            linking_visibility = _manifest_option(
+                manifest, payload, "linking", "visibility",
+                "memdsl.workspace.v2 requires object-valued linking")
             if linking_visibility not in LINKING_VISIBILITIES:
                 raise SchemaError(
                     f"{manifest}: linking.visibility must be 'report' or 'strict'")
-            enforcement = payload.get("enforcement", {"mode": "report"})
-            if not isinstance(enforcement, dict):
-                raise SchemaError(
-                    f"{manifest}: enforcement must be an object")
-            unknown_enforcement = sorted(set(enforcement) - {"mode"})
-            if unknown_enforcement:
-                raise SchemaError(
-                    f"{manifest}: enforcement has unknown field(s): "
-                    f"{', '.join(unknown_enforcement)}")
-            enforcement_mode = enforcement.get("mode", "report")
+            enforcement_mode = _manifest_option(
+                manifest, payload, "enforcement", "mode",
+                "enforcement must be an object", default="report")
             if enforcement_mode not in ENFORCEMENT_MODES:
                 raise SchemaError(
                     f"{manifest}: enforcement.mode must be 'report', "
                     "'quarantine', or 'strict'")
             explicit_edges_enabled = False
             if manifest_version == WORKSPACE_SCHEMA_VERSION_V3:
-                features = payload.get("features")
-                if not isinstance(features, dict):
-                    raise SchemaError(
-                        f"{manifest}: memdsl.workspace.v3 requires object-valued features")
-                unknown_features = sorted(set(features) - {"explicit_edges"})
-                if unknown_features:
-                    raise SchemaError(
-                        f"{manifest}: features has unknown field(s): "
-                        f"{', '.join(unknown_features)}")
-                if features.get("explicit_edges") != EXPLICIT_EDGES_FEATURE:
+                feature = _manifest_option(
+                    manifest, payload, "features", "explicit_edges",
+                    "memdsl.workspace.v3 requires object-valued features")
+                if feature != EXPLICIT_EDGES_FEATURE:
                     raise SchemaError(
                         f"{manifest}: features.explicit_edges must be "
                         f"{EXPLICIT_EDGES_FEATURE!r}")

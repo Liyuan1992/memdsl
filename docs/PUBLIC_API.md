@@ -33,6 +33,341 @@ The dependency-free core API supports Python 3.9+. The optional
 `mcp>=1.2` does. In-process Python 3.9 hosts can use every API documented
 below except the MCP SDK/server surface.
 
+### Opt-in task and rule applicability
+
+`memdsl.applicability` adds a separate experimental read path. A host can
+describe work by domain, action and object, or explicitly provide its reviewed
+intent decision. A catalog maps these activities to existing rule IDs and,
+optionally, supporting memory IDs. The source workspace and its resolved view
+determine what the caller can read and which constraints have authority.
+The existing `check_compliance` and `memdsl check` defaults retain their
+lexical selection and deterministic guard semantics.
+
+| Question | Input | Result |
+| --- | --- | --- |
+| What is the task? | Task text, catalog vocabulary, optional observed task context or reviewed host decision | Confirmed and possible intents, uncertainty, origin of the decision |
+| What applies? | Confirmed intents, scoped source IDs, access-aware view and global rules | Selected constraints, supporting memories, possible rules and reasons |
+| What does execution decide? | Confirmed eligible rules, candidate text and asserted exceptions | Per-rule guard results, applied exceptions and a reproducible verdict |
+
+```python
+import json
+from pathlib import Path
+from memdsl import compile_workspace, resolve_view
+from memdsl.applicability import TaskIntent, check_applicability
+from memdsl.compliance import execute_confirmed_constraints
+
+folder = Path("examples/semantic-check")
+catalog = json.loads((folder / "catalog.json").read_text(encoding="utf-8"))
+view = resolve_view(compile_workspace(str(folder / "memory.mem")))
+task = "Prepare an admission pass."
+candidate = "Evening show."
+result = check_applicability(
+    view, task, candidate, catalog=catalog,
+    intent=TaskIntent(domain="boxoffice", action="issue", object="admission_pass"),
+)
+assert result["verdict"] == "block"
+assert "boundary:pass.seat" in result["selected_ids"]
+
+# A host with confirmed source IDs can enter the guard stage directly.
+execution = execute_confirmed_constraints(
+    view, task, candidate, constraint_ids=["boundary:pass.seat"],
+    asserted_exceptions=["standing-event"],
+)
+assert execution.verdict == "allow"
+```
+
+The opt-in CLI reads the same local catalog. An optional UTF-8 JSON context
+file accepts `domain`, `action` and `object`. The CLI uses exit codes 0 for
+allow, 1 for block, and 2 for review or an invalid request.
+
+```console
+memdsl check examples/semantic-check -t "Please issue an admission pass" -c "Evening show" --intent-catalog examples/semantic-check/catalog.json --json
+```
+
+The catalog is host-maintained metadata. Global obligations, lifecycle,
+authorization, guards and permitted exceptions come from the source. Pass a
+principal-bound `ResolvedView` when the host enforces read access. Submit
+exception assertions separately from text. The deterministic executor requires
+exact eligible rule IDs and applies all mandatory globals. Missing authority
+can require review. A confirmed visible violation produces a block.
+
+For optional semantic inference the host can submit a `TaskIntent` carrying
+`confirmed_intent_ids`, `possible_intent_ids`, `uncertain`, `out_of_scope`
+and a short `provenance` string. Keep the upstream decision and its model or
+review version alongside the execution trace. The constraint executor does
+not invoke a model. Replaying a recorded decision against the same source,
+view, task, draft and exception assertions reproduces the guard result.
+The [fictional labeled workspace](../examples/semantic-check/LABELS.md) and
+[offline evaluator](../benchmarks/semantic_applicability.py) measure intent,
+rule selection and execution separately.
+
+To control inference cost, call `select_applicability(view, task, catalog=catalog,
+intent=observations)` before sending any draft to the checker. Its
+`needs_intent_resolution` field identifies ambiguity that a host can resolve.
+An authority or catalog error requires repairing the source or obtaining an
+authorized view. For an explicit host abstention pass `TaskIntent(uncertain=True)`.
+For a verified unrelated task use `TaskIntent(out_of_scope=True)`. Both paths
+still check mandatory source rules. Supporting `memory_ids` remain contextual
+evidence with their original roles.
+
+The local selector binds each action to its object when every part joined
+by `and`, `以及` or `和` names both in the catalog. For example, `stamp card
+and file slip` selects the two stated activities even when the catalog also
+contains `stamp slip` and `file card`. A shared verb or object keeps the phrase
+together. A conjunction inside a catalog alias belongs to the name. A separate
+conjunction can still join two activities. An opening catalog domain followed
+by a colon scopes those activities, and an item that names its own domain
+uses that domain. For example, `museum: stamp card and library: file slip`
+selects one activity in each domain.
+
+The local selector recognizes explicit alternatives in a clause. For example,
+`repair the case instead of stamping the card` excludes the latter activity.
+With `repair the case or stamp the card`, distinct recognized activities stay
+possible until the host resolves the choice. A visible constraint required by
+every recognized alternative can already run. The trace records
+`task:all_alternatives` for such a constraint. The interpreter also recognizes
+the Chinese choice markers `或者` and `还是`. These patterns cover a limited
+fragment of natural language. A host can supply the intended activity when
+the task needs context.
+
+For a recognized conditional, the offline selector treats the predicate as
+unknown. In `seal the card; if the parcel arrives, wrap the parcel`, sealing
+is confirmed and wrapping remains possible. With an explicit alternative,
+the selector can confirm a rule shared by both branches even when the
+activity itself is uncertain. A host that observes the predicate can record
+its resolved activity choice for deterministic replay.
+
+The selector also treats an unobserved `unless` condition as unresolved.
+Within one task, an explicit correction can withdraw a previously requested
+activity. For an explicitly named withdrawal, the action and object must
+identify a single catalog activity that was part of an earlier instruction.
+A replacement such as `and stamp the tile instead` must itself resolve.
+Another activity that still requires the same rule keeps that rule
+applicable. A catalog activity such as `cancel booking` can itself be the
+requested work. Hosts can record an interpretation when a correction depends
+on an earlier conversation.
+
+Hosts that can enumerate feasible combinations of activities can import
+`record_worlds` and `check_record` from `memdsl.applicability`. For example, if
+either folding or stamping a tile requires the same seal rule, that rule
+applies even while the activity is undecided. Use `record_worlds` with a
+resolved view, the task, the catalog, a list of feasible activity lists,
+and a provenance label. An empty list inside the alternatives represents a
+possible outcome with no activity. Pass the resulting record to `check_record`
+with the same view, task and catalog and the candidate text, or save it as
+JSON for `memdsl check --intent-catalog catalog.json --intent-decision record.json`.
+The `memdsl.feasible_activities.v2` record binds the original observations
+and the complete list of combinations. Each check returns authorized
+background memories required in every combination and enforces the shared
+rules. A memory specific to one alternative requires further confirmation.
+Use an object such as `{"activities": ["fold"], "outside": true}` for an
+outcome that combines catalog work with a separate request outside the
+catalog. The record preserves that association. Source guards continue to
+apply to the catalog activities and any mandatory global constraints.
+The [original host example](../examples/semantic-check/host_worlds.py)
+still creates `host.feasible_activities.v1` records. Both entry points
+replay that format with its original rule and memory semantics.
+
+A host with ordered, scoped observations can bind them before projecting the
+surviving activities. Each inner list contains one feasible history in time
+order. The host attests that these alternatives are complete.
+
+```python
+from memdsl.applicability import record_ordered_activities
+
+record = record_ordered_activities(view, task, catalog=catalog, complete=True,
+    provenance="reviewed task form", histories=[[
+        {"scope": "paper", "request": "fold"},
+        {"scope": "ink", "request": "mark"},
+        {"scope": "ink", "request": "wash"},
+        {"withdraw_first": "ink"},
+    ]])
+```
+
+This record retains folding and washing. Repeated requests occupy separate
+positions. Scope IDs compare exactly. The host supplies the scope of the
+requested work, including for work outside its current directory. A withdrawal
+with JSON `null` as its target explicitly addresses the first occurrence across
+all scopes. A known operation outside the catalog can occupy a position as
+`{"scope": "ink", "outside": true}`. If its catalog membership is unknown,
+supply the feasible alternatives or request review. An unmatched withdrawal
+or an incomplete set of histories raises `ValueError`. A complete history
+with no surviving work attests no activity and still evaluates mandatory
+global rules. Use `check_record` or `memdsl check --intent-decision` for replay.
+The record binds every event, including canceled ones, to the task, catalog,
+observations and read view. The host authenticates the source of these events.
+
+A host that confirms all requested work was withdrawn can explicitly attest
+that disposition using the same record and replay interfaces.
+
+```python
+from memdsl.applicability import CONFIRMED_NO_ACTIVITY_VERSION, record_worlds
+
+record = record_worlds(view, task, catalog=catalog, worlds=[[]],
+                       provenance="confirmed change request",
+                       schema_version=CONFIRMED_NO_ACTIVITY_VERSION)
+```
+
+The `memdsl.confirmed_no_activity.v1` record accepts one empty world with
+`outside=false`. It binds the task, view, catalog, observations and provenance.
+The intent is resolved with no activities. Global and independently applicable
+constraints still run, and unavailable source constraints still require review.
+A plain empty v2 world retains an unclear intent. A solely external task
+uses an empty world with `outside=true`. An unresolved choice between an empty
+world and an activity retains both alternatives in the ordinary v2 record.
+
+The result exposes `intent_status`, `applicability_status`, `execution_status`
+and the final `verdict` separately. The trace records the source fingerprint,
+view, catalog hash, input hashes, selection reasons and host provenance.
+Retain the original authorized inputs in the host if an exact replay is needed.
+
+The CLI accepts a recorded host interpretation through `--intent-decision FILE`
+alongside `--intent-catalog`. The host decides the activity before seeing a
+candidate. Bind its decision to the original task, catalog, observations and
+resolved view when recording it.
+
+```python
+import json
+from pathlib import Path
+from memdsl import compile_workspace, resolve_view
+from memdsl.applicability import TaskIntent, intent_request_id
+
+workspace = Path("examples/semantic-check")
+view = resolve_view(compile_workspace(str(workspace / "memory.mem")))
+catalog = json.loads((workspace / "catalog.json").read_text(encoding="utf-8"))
+task = "Prepare the document our usher will tear at the door."
+observations = TaskIntent()
+record = {
+    "schema_version": "memdsl.intent_decision.v1",
+    "request_id": intent_request_id(view, task, catalog=catalog, observations=observations),
+    "decision": {"confirmed_intent_ids": ["boxoffice.issue_pass"], "provenance": "manual-review"},
+}
+Path("decision.json").write_text(json.dumps(record), encoding="utf-8")
+```
+
+```console
+memdsl check examples/semantic-check/memory.mem -t "Prepare the document our usher will tear at the door." -c "Admit one" --intent-catalog examples/semantic-check/catalog.json --intent-decision decision.json --json
+```
+
+This example returns `block` and exit code 1 because the proposed pass lacks
+`SEAT`. A record can contain confirmed or possible activity IDs, an explicit
+out-of-scope or uncertain disposition, and the host provenance. Pass the
+recorded observations again with `--intent-context` and the same subject or
+scope flags if used. SDK hosts can call `replay_intent` with the record before
+`check_applicability`. A different task, catalog, observed context or view
+requires a new decision. The digest detects mismatches. Hosts control who can
+supply a decision file. Each draft and its separately asserted exceptions go
+through the normal deterministic executor.
+
+### Model-hosted queries over MCP
+
+Start the built-in server with `memdsl-mcp -w examples/alex --scopes read:summary,read:search`.
+In a model host, call `memory_catalog(limit=8)`, then `memory_query(query="Aurora multi-device storage")`.
+Read the returned declaration with `memory_explain(id="decision:aurora.db_postgres_migration")`
+and check its status, scope and evidence before citing it. If the first query misses,
+use the returned vocabulary, or browse with `memory_list` and explain the relevant IDs.
+Check the final draft using `memory_check(task=original_task, candidate=final_text)`.
+This MCP tool uses the default rule selector.
+
+The built-in server advertises catalog, query, list, explain, trace and check as
+read-only operations on the configured workspace when the MCP SDK supports tool
+annotations. Clients still apply their own authorization policy and the server
+enforces scopes on every call. Injected service implementations can have custom
+effects and receive no such hints.
+
+#### Reuse a strong host's activity decision
+
+For a dedicated, trusted host, configure a public activity catalog and grant
+the `host:intent` and `read:search` scopes when starting the server:
+
+```console
+memdsl-mcp -w examples/semantic-check --scopes read:summary,read:search,host:intent --client playhouse-host --intent-catalog examples/semantic-check/catalog.json
+```
+
+1. Call `memory_bind_intent(task=original_task)`. The reply includes a
+   `request_id` and the activity IDs whose mapped declarations this view can read.
+   For unfamiliar IDs, set `include_descriptions=true` in this options call.
+   The additional `activities` list follows the same ID order and gives each
+   visible activity's catalog-defined `id`, `domain`, `action` and `object`.
+2. Before drafting, interpret the task. Call `memory_bind_intent` again with
+   the original task, the returned `request_id` and, for example,
+   `worlds=[["boxoffice.count_sales"]]`. Each inner list describes a complete
+   feasible interpretation. Use separate lists for alternatives. Plain
+   `worlds=[[]]` leaves intent unresolved. Set `no_activity=true` with
+   `worlds=[[]]` only if the host confirms the whole order was withdrawn.
+3. Pass the returned `record` unchanged to `memory_check_record(task=original_task,
+   candidate=draft, record=record)` for each draft. The reply includes the verdict
+   in `status` and the SDK's selection, execution and trace in `applicability`.
+   An invalid or stale record has `ok=false` and cannot approve a draft.
+
+The deployment loads its catalog at startup and supplies the host identity.
+Activity names are host-provided public vocabulary. Source rules and access
+rights come from the current workspace. The caller supplies activity choices
+only. Source-global constraints still run, and an unavailable constraint can
+require review. Host decisions do not grant exceptions. The request digest binds
+the task, catalog, observations and view. It is a consistency check; use
+transport isolation or authentication to restrict who can make host decisions.
+Both optional MCP tools operate without persistent writes, and appear only
+when the configured service has the required catalog and scopes.
+
+### Candidate memories for host review
+
+`memdsl candidates examples/alex -q "write a public blog post" --json` suggests
+up to eight active, readable memory IDs by default. Use `--limit N` or the
+SDK keyword `limit=N` to change the number of candidates available for host
+review. A limit of zero returns an empty list. Optional `--project` context can
+adjust their order. Each suggestion requires a match in the task itself.
+The default `anchored` ranking requires a rare task term and applies score
+cutoffs. Use `--ranking bm25` or `ranking="bm25"` to rank all positive
+task matches by the same field-weighted BM25 score up to the requested limit.
+Reviewing this wider list can recover relevant memories and add irrelevant ones.
+The two-field sparse index uses words and character n-grams in the name,
+claim, title and metadata. It builds entirely on the local machine.
+
+```python
+from memdsl import compile_workspace, resolve_view
+from memdsl.candidates import CandidateIndex
+
+view = resolve_view(compile_workspace("examples/alex"))
+index = CandidateIndex(view)
+hits = index.suggest("write a public blog post", view=view)
+```
+
+Reuse the index for queries against the same authorized source snapshot and
+view. Rebuild it after source, time or permission changes. Scores express
+textual relevance. A host reviews the candidates' meaning and scope before
+confirming applicable IDs. Increasing the limit preserves the previous result
+as a prefix for the same view and task. The lexical eligibility and score
+thresholds can still omit relevant memories expressed in different terms.
+Use the normal source-based check for mandatory rules even
+when this list is empty.
+
+When the host specifically needs guidance, pass `runtime_role="guidance"`
+to `suggest`, or use `memdsl candidates --runtime-role guidance`. The
+role filter runs before the score cutoff and result limit. Scoring uses
+the same authorized corpus. Other roles still participate in ordinary queries.
+
+To search a host-verified subset of the view, construct
+`CandidateIndex(view, candidate_ids=eligible_ids)`. Only visible, eligible
+members of that subset contribute to corpus statistics and candidate scores.
+An empty iterable builds an empty index. Unknown or unauthorized IDs grant
+no access. The host owns the evidence for membership, such as the date when
+a source record became available. Rebuild the index when that evidence changes.
+The CLI accepts a repeated `--candidate-id` for an explicit list of members.
+
+When all recognized alternatives for a task require the same visible
+supporting memory, local selection includes that memory in `memory_ids`
+even if the particular activity is unresolved. A branch with no matching
+activity supplies no such guarantee.
+
+After the host reviews supporting memories, pass their canonical IDs to
+`select_applicability` with `TaskIntent(confirmed_memory_ids=reviewed_ids)`.
+The selector checks each ID against the same authorized view and exposes
+eligible supporting records in `memory_ids`. For example, a host reviewing
+Aurora's migration notes can confirm `decision:aurora.db_postgres_migration`
+from the fictional Alex workspace. Hard-rule IDs belong in
+`confirmed_rule_ids` and run through the deterministic compliance check.
+
 Import stable entry points from the package root:
 
 ```python

@@ -1,0 +1,37 @@
+; One activity or rule, one condition that could evaluate either way.
+; Independent work applies regardless of that outcome.
+(set-logic QF_LIA)
+(declare-const independent Bool)
+(declare-const true-arm Bool)
+(declare-const false-arm Bool)
+(define-fun guaranteed () Bool (or independent (and true-arm false-arm)))
+(define-fun maybe () Bool (and (not guaranteed) (or true-arm false-arm)))
+(define-fun holds ((condition Bool)) Bool (or independent (ite condition true-arm false-arm)))
+(push)
+(assert (distinct guaranteed (and (holds true) (holds false))))
+(check-sat)
+(pop)
+(push)
+(assert (distinct maybe (and (or (holds true) (holds false)) (not (and (holds true) (holds false))))))
+(check-sat)
+(pop)
+; Without an else, an action exclusive to the true arm cannot be mandatory.
+(push)
+(assert (and (not independent) true-arm (not false-arm) guaranteed))
+(check-sat)
+(pop)
+; A selector that pools branch obligations can force an optional action.
+(push)
+(assert (and (not independent) (or true-arm false-arm) (not guaranteed)))
+(check-sat)
+(pop)
+; Each nonoverlapping matched character consumes a shared occurrence.
+; A score reaching 0.72 (18/25) requires both upper bounds to reach it.
+(declare-const matches Int)
+(declare-const overlap Int)
+(declare-const shorter Int)
+(declare-const total Int)
+(assert (and (> total 0) (>= matches 0) (<= matches overlap) (<= overlap shorter)))
+(assert (and (>= (* 50 matches) (* 18 total))
+             (or (< (* 50 overlap) (* 18 total)) (< (* 50 shorter) (* 18 total)))))
+(check-sat)

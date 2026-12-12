@@ -6,24 +6,27 @@ proof system: source declarations and their evidence remain authoritative.
 
 from __future__ import annotations
 
-import base64
 from collections import deque
-import hashlib
-import json
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
+from memdsl._wire import (
+    _blocked_page, PageCursor, bounded_integer as _validated_int,
+    decode_page, digest_json as _digest_json,
+    encode_page, fitting_prefix, json_size as _json_bytes,
+)
 from memdsl.compiler import (
     RELATION_REGISTRY,
     CompiledEdge,
     WorkspaceInput,
     ensure_compiled,
 )
-from memdsl.model import Declaration
+from memdsl.model import _declaration_fields, Declaration
 from memdsl.view import (
     ResolvedView,
     access_policy_readable,
     diagnostic_summary,
     resolve_view,
+    _bound_source_view, _enforcement_summary,
 )
 
 
@@ -80,15 +83,10 @@ def trace_memory(
     include_quarantined_metadata: bool = False,
 ) -> dict:
     """Return one statelessly paged BFS Trace under node/edge/byte budgets."""
-    schema_version = (
-        TRACE_SCHEMA_V2
-        if isinstance(source, ResolvedView) and source.enforcement_active
-        else TRACE_SCHEMA
-    )
     return _build_trace(
         source,
         anchors,
-        schema_version=schema_version,
+        schemas=(TRACE_SCHEMA, TRACE_SCHEMA_V2),
         direction=direction,
         relations=relations,
         max_depth=max_depth,
@@ -101,29 +99,11 @@ def trace_memory(
     )
 
 
-def _build_mcp_memory_trace(
-    source: TraceSource,
-    anchors: Sequence[str],
-    **kwargs,
-) -> dict:
-    schema_version = (
-        MCP_TRACE_SCHEMA_V2
-        if isinstance(source, ResolvedView) and source.enforcement_active
-        else MCP_TRACE_SCHEMA
-    )
-    return _build_trace(
-        source,
-        anchors,
-        schema_version=schema_version,
-        **kwargs,
-    )
-
-
 def _build_trace(
     source: TraceSource,
     anchors: Sequence[str],
     *,
-    schema_version: str,
+    schemas: Tuple[str, str],
     direction: str,
     relations: Optional[Sequence[str]],
     max_depth: int,
@@ -134,6 +114,8 @@ def _build_trace(
     include_provisional: bool,
     include_quarantined_metadata: bool = False,
 ) -> dict:
+    legacy_schema, enforced_schema = schemas
+    schema_version = enforced_schema if isinstance(source, ResolvedView) and source.enforcement_active else legacy_schema
     normalized_direction = str(direction or "").strip().lower()
     if normalized_direction not in {"outgoing", "incoming", "both"}:
         raise ValueError("direction must be outgoing, incoming, or both")
@@ -154,14 +136,7 @@ def _build_trace(
     if not isinstance(include_quarantined_metadata, bool):
         raise ValueError("include_quarantined_metadata must be a boolean")
     relation_filter = _normalized_relations(relations)
-    if isinstance(source, ResolvedView):
-        view = source
-        if view.compiled is None:
-            raise ValueError("ResolvedView is not bound to a compiled workspace")
-        compiled = view.compiled
-    else:
-        compiled = ensure_compiled(source)
-        view = resolve_view(compiled)
+    compiled, view = _bound_source_view(source)
     if compiled.workspace.explicit_edges_enabled:
         schema_version = (
             MCP_TRACE_SCHEMA_EXPLICIT_EDGE
@@ -176,17 +151,16 @@ def _build_trace(
         raise ValueError(
             "unknown relation filter(s): " + ", ".join(unknown_relations))
     enforced = view.enforcement_active
+    page_cursor = PageCursor(
+        TRACE_CONTRACT_VERSION, TRACE_CURSOR_VERSION, TraceCursorError,
+        "cursor Trace request identity changed", ("n", "e"), "cursor offsets are invalid",
+    )
     if cursor:
         # Cursor revision identity wins over anchor resolution.  If Source or
         # View changed enough to remove an anchor, pagination must still fail
         # as stale rather than looking like an unrelated first-page miss.
         try:
-            _decode_cursor(
-                str(cursor),
-                source_fingerprint=view.context.source_fingerprint,
-                view_id=view.view_id,
-                request_hash="",
-            )
+            page_cursor.decode(str(cursor), view, "")
         except TraceCursorError as exc:
             if exc.code != "cursor_mismatch":
                 raise
@@ -211,43 +185,18 @@ def _build_trace(
     }
     safe_diagnostics = list(view.visible_diagnostics())
 
-    def safe_view_envelope() -> dict:
+    def safe_view_envelope():
         envelope = view.envelope(include_diagnostics=False)
-        envelope["diagnostic_summary"] = {
-            **diagnostic_summary(safe_diagnostics),
-            "blocking": sum(
-                1 for item in safe_diagnostics
-                if item in view.blocking_diagnostics),
-            "enforced": sum(
-                1 for item in safe_diagnostics
-                if item.enforcement_scope != "report"),
-        }
+        envelope["diagnostic_summary"] = _enforcement_summary(
+            safe_diagnostics, [d for d in safe_diagnostics if d in view.blocking_diagnostics])
         return envelope
+
     if view.blocked:
-        result = {
-            "ok": False,
-            "schema_version": schema_version,
-            "status": "compiler_error",
-            "view": safe_view_envelope(),
-            "available_nodes": 0,
-            "available_edges": 0,
-            "returned_nodes": 0,
-            "returned_edges": 0,
-            "nodes": [],
-            "tree_edges": [],
-            "back_edges": [],
-            "cross_edges": [],
-            "truncated": False,
-            "next_cursor": None,
-            "completeness": "blocked",
-            "next_actions": [
-                "Run lint and repair blocking identity/source diagnostics."
-            ],
-        }
-        if _json_bytes(result) > byte_limit:
-            raise ValueError(
-                "max_bytes is too small for the Trace error envelope")
-        return result
+        return _blocked_page(
+            schema_version, safe_view_envelope(),
+            {"available_nodes": 0, "available_edges": 0, "returned_nodes": 0, "returned_edges": 0,
+             "nodes": [], "tree_edges": [], "back_edges": [], "cross_edges": []},
+            surface="Trace", max_bytes=byte_limit)
     canonical_anchors = _resolve_anchors(
         compiled,
         view,
@@ -274,12 +223,7 @@ def _build_trace(
     node_offset = 0
     edge_offset = 0
     if cursor:
-        node_offset, edge_offset = _decode_cursor(
-            str(cursor),
-            source_fingerprint=view.context.source_fingerprint,
-            view_id=view.view_id,
-            request_hash=request_hash,
-        )
+        node_offset, edge_offset = page_cursor.decode(str(cursor), view, request_hash)
 
     nodes, edges = _bfs_trace(
         compiled,
@@ -304,24 +248,12 @@ def _build_trace(
         has_more = (
             next_node_offset < len(nodes) or next_edge_offset < len(edges))
         next_cursor = (
-            _encode_cursor(
-                source_fingerprint=view.context.source_fingerprint,
-                view_id=view.view_id,
-                request_hash=request_hash,
-                node_offset=next_node_offset,
-                edge_offset=next_edge_offset,
-            )
+            page_cursor.encode(view, request_hash, next_node_offset, next_edge_offset)
             if has_more else None
         )
-        tree_edges = [
-            item for item in selected_edges
-            if item["classification"] == "tree"]
-        back_edges = [
-            item for item in selected_edges
-            if item["classification"] == "back"]
-        cross_edges = [
-            item for item in selected_edges
-            if item["classification"] == "cross"]
+        classified = {"tree_edges": [], "back_edges": [], "cross_edges": []}
+        for edge in selected_edges:
+            classified[edge["classification"] + "_edges"].append(edge)
         payload = {
             "ok": True,
             "schema_version": schema_version,
@@ -350,9 +282,7 @@ def _build_trace(
             "returned_nodes": len(selected_nodes),
             "returned_edges": len(selected_edges),
             "nodes": list(selected_nodes),
-            "tree_edges": tree_edges,
-            "back_edges": back_edges,
-            "cross_edges": cross_edges,
+            **classified,
             "truncated": has_more,
             "next_cursor": next_cursor,
             "completeness": "partial" if has_more else "complete",
@@ -379,16 +309,10 @@ def _build_trace(
             ],
         }
         if enforced and include_quarantined_metadata:
-            payload["quarantined"] = [
-                {"id": item.id, "reasons": list(view.reasons_for(item))}
-                for item in view.quarantined[:20]
-            ]
-            payload["quarantined_truncated"] = len(view.quarantined) > 20
+            payload.update(view._quarantine_preview(view.quarantined))
         return payload
 
-    selected_nodes: List[dict] = []
-    selected_edges: List[dict] = []
-    empty = payload_for(selected_nodes, selected_edges)
+    empty = payload_for([], [])
     if _json_bytes(empty) > byte_limit:
         raise ValueError(
             "max_bytes is too small for the Trace envelope; increase the budget")
@@ -400,18 +324,13 @@ def _build_trace(
         complete_page = payload_for(full_page_nodes, full_page_edges)
         if _json_bytes(complete_page) <= byte_limit:
             return complete_page
+    selected_nodes = fitting_prefix(
+        full_page_nodes, lambda items: _json_bytes(payload_for(items, [])) <= byte_limit)
+    selected_edges = fitting_prefix(
+        full_page_edges, lambda items: _json_bytes(payload_for(selected_nodes, items)) <= byte_limit)
 
-    for item in full_page_nodes:
-        prospective = selected_nodes + [item]
-        if _json_bytes(payload_for(prospective, selected_edges)) > byte_limit:
-            break
-        selected_nodes.append(item)
-    for item in full_page_edges:
-        prospective = selected_edges + [item]
-        if _json_bytes(payload_for(selected_nodes, prospective)) > byte_limit:
-            break
-        selected_edges.append(item)
-
+    if (full_page_nodes or full_page_edges) and not (selected_nodes or selected_edges):
+        raise ValueError("max_bytes is too small for a Trace item; increase the budget")
     result = payload_for(selected_nodes, selected_edges)
     if _json_bytes(result) > byte_limit:
         raise AssertionError("Trace byte budget accounting drifted")
@@ -615,10 +534,7 @@ def _bfs_trace(
         declaration = visible_by_id[node_id]
         nodes.append({
             "sequence": sequence,
-            "id": declaration.id,
-            "type": declaration.kind,
-            "runtime_role": declaration.runtime_role,
-            "status": declaration.status,
+            **_declaration_fields(declaration, "id", "type", "runtime_role", "status"),
             "lane": (
                 "authoritative"
                 if id(declaration) in authoritative_objects else "provisional"
@@ -640,55 +556,28 @@ def _adjacent_edges(
     readable_explicit_edge_ids: set,
 ) -> list:
     adjacent = []
-    if direction in {"outgoing", "both"}:
-        adjacent.extend(
-            ("outgoing", edge, str(edge.target_id or ""))
-            for edge in compiled.outgoing.get(node_id, ())
-        )
-        adjacent.extend(
-            ("outgoing", edge, str(edge.target_id or ""))
-            for edge in compiled.explicit_outgoing.get(node_id, ())
-            if edge.edge_id in readable_explicit_edge_ids
-        )
-    if direction in {"incoming", "both"}:
-        adjacent.extend(
-            ("incoming", edge, edge.source_id)
-            for edge in compiled.incoming.get(node_id, ())
-        )
-        adjacent.extend(
-            ("incoming", edge, str(edge.source_id or ""))
-            for edge in compiled.explicit_incoming.get(node_id, ())
-            if edge.edge_id in readable_explicit_edge_ids
-        )
-    if not compiled.workspace.explicit_edges_enabled:
-        return sorted(
-            [
-                (traversal_direction, (edge,), neighbor_id)
-                for traversal_direction, edge, neighbor_id in adjacent
-            ],
-            key=lambda item: (
-                item[0], item[1][0].relation, item[2], item[1][0].edge_id),
-        )
-    grouped = {}
-    for traversal_direction, edge, neighbor_id in adjacent:
-        key = (
-            traversal_direction,
-            edge.source_id,
-            edge.relation,
-            edge.target_id or edge.target_ref,
-            neighbor_id,
-        )
-        grouped.setdefault(key, []).append(edge)
-    coalesced = [
-        (key[0], tuple(values), key[4])
-        for key, values in grouped.items()
-    ]
-    return sorted(coalesced, key=lambda item: (
-        item[0],
-        item[1][0].relation,
-        item[2],
-        tuple(sorted(edge.edge_id for edge in item[1])),
-    ))
+    for way in ("outgoing", "incoming"):
+        if direction not in (way, "both"):
+            continue
+        legacy = getattr(compiled, way).get(node_id, ())
+        explicit = getattr(compiled, "explicit_" + way).get(node_id, ())
+        for edge in legacy:
+            neighbor = str(edge.target_id or "") if way == "outgoing" else edge.source_id
+            adjacent.append((way, edge, neighbor))
+        for edge in explicit:
+            if edge.edge_id in readable_explicit_edge_ids:
+                neighbor = edge.target_id if way == "outgoing" else edge.source_id
+                adjacent.append((way, edge, str(neighbor or "")))
+    if compiled.workspace.explicit_edges_enabled:
+        groups = {}
+        for way, edge, neighbor in adjacent:
+            key = (way, neighbor, edge.source_id, edge.relation, edge.target_id or edge.target_ref)
+            groups.setdefault(key, []).append(edge)
+        rows = [(key[0], tuple(edges), key[1]) for key, edges in groups.items()]
+    else:
+        rows = [(way, (edge,), neighbor) for way, edge, neighbor in adjacent]
+    return sorted(rows, key=lambda row: (
+        row[0], row[1][0].relation, row[2], tuple(sorted(edge.edge_id for edge in row[1]))))
 
 
 def _is_ancestor(candidate: str, node_id: str, parent: Dict[str, Optional[str]]) -> bool:
@@ -711,96 +600,3 @@ def _normalized_relations(relations: Optional[Sequence[str]]) -> Tuple[str, ...]
             raise ValueError("relations must contain non-empty strings")
         normalized.add(relation)
     return tuple(sorted(normalized))
-
-
-def _encode_cursor(
-    *,
-    source_fingerprint: str,
-    view_id: str,
-    request_hash: str,
-    node_offset: int,
-    edge_offset: int,
-) -> str:
-    payload = {
-        "v": TRACE_CURSOR_VERSION,
-        "s": source_fingerprint,
-        "w": view_id,
-        "r": request_hash,
-        "n": node_offset,
-        "e": edge_offset,
-    }
-    raw = json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    body = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-    checksum = hashlib.sha256(
-        (TRACE_CONTRACT_VERSION + ":" + body).encode("ascii")
-    ).hexdigest()[:24]
-    return body + "." + checksum
-
-
-def _decode_cursor(
-    token: str,
-    *,
-    source_fingerprint: str,
-    view_id: str,
-    request_hash: str,
-) -> Tuple[int, int]:
-    try:
-        body, checksum = token.split(".", 1)
-        expected = hashlib.sha256(
-            (TRACE_CONTRACT_VERSION + ":" + body).encode("ascii")
-        ).hexdigest()[:24]
-        if checksum != expected:
-            raise ValueError("checksum")
-        padding = "=" * (-len(body) % 4)
-        raw = base64.urlsafe_b64decode((body + padding).encode("ascii"))
-        payload = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
-        raise TraceCursorError(
-            "invalid_cursor", "cursor is malformed or has invalid integrity") from exc
-    if not isinstance(payload, dict) or payload.get("v") != TRACE_CURSOR_VERSION:
-        raise TraceCursorError("invalid_cursor", "cursor version is unsupported")
-    if payload.get("s") != source_fingerprint or payload.get("w") != view_id:
-        raise TraceCursorError(
-            "cursor_stale", "source fingerprint or view id changed")
-    if payload.get("r") != request_hash:
-        raise TraceCursorError(
-            "cursor_mismatch", "cursor Trace request identity changed")
-    node_offset = payload.get("n")
-    edge_offset = payload.get("e")
-    if any(
-        not isinstance(value, int) or isinstance(value, bool) or value < 0
-        for value in (node_offset, edge_offset)
-    ):
-        raise TraceCursorError("invalid_cursor", "cursor offsets are invalid")
-    return node_offset, edge_offset
-
-
-def _validated_int(value, name: str, *, minimum: int, maximum: int) -> int:
-    if not isinstance(value, int) or isinstance(value, bool):
-        raise ValueError(f"{name} must be an integer")
-    if value < minimum or value > maximum:
-        raise ValueError(f"{name} must be between {minimum} and {maximum}")
-    return value
-
-
-def _json_bytes(payload: object) -> int:
-    return len(json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8"))
-
-
-def _digest_json(payload: object) -> str:
-    return hashlib.sha256(json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")).hexdigest()

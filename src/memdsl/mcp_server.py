@@ -17,10 +17,12 @@ Or register with an MCP client, e.g. Claude Code:
 from __future__ import annotations
 
 import argparse
+from functools import wraps as _wraps
+from inspect import signature as _signature
 import json
 import os
 import sys
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 from memdsl.mcp_service import MemdslMCPService, TOOL_NAMES
 
@@ -55,6 +57,10 @@ SERVER_INSTRUCTIONS = (
 )
 
 
+class _TransportService(MemdslMCPService):
+    _transport_owned = True
+
+
 def build_mcp_server(service: Optional[MemdslMCPService] = None, **service_kwargs: Any):
     try:
         try:
@@ -67,33 +73,31 @@ def build_mcp_server(service: Optional[MemdslMCPService] = None, **service_kwarg
             "for example: pip install memdsl[mcp]"
         ) from exc
 
-    svc = service or MemdslMCPService(**service_kwargs)
+    svc = service or _TransportService(**service_kwargs)
     mcp = FastMCP(SERVER_NAME, instructions=SERVER_INSTRUCTIONS)
+    # Older supported SDKs predate tool annotations. An injected service may
+    # also override reads with host-defined side effects.
+    read_options = {}
+    if type(svc) is _TransportService and "annotations" in _signature(mcp.tool).parameters:
+        from mcp.types import ToolAnnotations
+        read_options["annotations"] = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 
-    @mcp.resource("memdsl://status", mime_type="application/json")
-    def memdsl_status() -> str:
-        """memdsl workspace status: files, memory types, schemas, and scopes."""
-        return _json(svc.status())
+    def json_resource(path, method, description):
+        def read() -> str:
+            return _json(getattr(svc, method)())
+        mcp.resource(f"memdsl://{path}", name=f"memdsl_{path}",
+                     description=description, mime_type="application/json")(read)
 
-    @mcp.resource("memdsl://map", mime_type="application/json")
-    def memdsl_map() -> str:
-        """Compact index of serviceable active and provisional lifecycle memory."""
-        return _json(svc.memory_map())
-
-    @mcp.resource("memdsl://catalog", mime_type="application/json")
-    def memdsl_catalog() -> str:
-        """Bounded module/type/subject/status navigation Catalog."""
-        return _json(svc.catalog())
-
-    @mcp.resource("memdsl://files", mime_type="application/json")
-    def memdsl_files() -> str:
-        """List .mem source files with their file ids."""
-        return _json(svc.list_files())
-
-    @mcp.resource("memdsl://types", mime_type="application/json")
-    def memdsl_types() -> str:
-        """Loaded standard and domain memory types."""
-        return _json(svc.list_types())
+    json_resource("status", "status",
+                  "memdsl workspace status: files, memory types, schemas, and scopes.")
+    json_resource("map", "memory_map",
+                  "Compact index of serviceable active and provisional lifecycle memory.")
+    json_resource("catalog", "catalog",
+                  "Bounded module/type/subject/status navigation Catalog.")
+    json_resource("files", "list_files",
+                  "List .mem source files with their file ids.")
+    json_resource("types", "list_types",
+                  "Loaded standard and domain memory types.")
 
     @mcp.resource("memdsl://file/{file_id}", mime_type="text/plain")
     def memdsl_file(file_id: str) -> str:
@@ -103,12 +107,32 @@ def build_mcp_server(service: Optional[MemdslMCPService] = None, **service_kwarg
             return _json(payload)
         return str(payload.get("content", ""))
 
-    @mcp.tool(name="memory_map")
+    def service_tool(method, *, positional=(), nullable=(), omit_false=(), read_only=False):
+        """Bind the explicit wire signature to the independently overridable service."""
+        def register(spec):
+            signature = _signature(spec)
+
+            @_wraps(spec)
+            def invoke(*args, **kwargs):
+                bound = signature.bind(*args, **kwargs)
+                bound.apply_defaults()
+                options = bound.arguments
+                for key in omit_false:
+                    if options[key] is False:
+                        del options[key]
+                for key in nullable:
+                    options[key] = options[key] or None
+                arguments = [options.pop(key) for key in positional]
+                return getattr(svc, method)(*arguments, **options)
+
+            return mcp.tool(name=spec.__name__, **(read_options if read_only else {}))(invoke)
+        return register
+
+    @service_tool("memory_map")
     def memory_map() -> dict:
         """Legacy v1 full Map retained for compatibility; prefer memory_catalog for bounded session-start navigation."""
-        return svc.memory_map()
 
-    @mcp.tool(name="memory_catalog")
+    @service_tool("catalog", nullable=('module', 'subject', 'cursor'), read_only=True)
     def memory_catalog(
         module: str = "",
         types: Optional[List[str]] = None,
@@ -121,19 +145,8 @@ def build_mcp_server(service: Optional[MemdslMCPService] = None, **service_kwarg
         representation: str = "structured",
     ) -> dict:
         """Read bounded Catalog pages filtered by module, type, subject, or lifecycle status."""
-        return svc.catalog(
-            module=module or None,
-            types=types,
-            subject=subject or None,
-            statuses=statuses,
-            limit=limit,
-            max_bytes=max_bytes,
-            cursor=cursor or None,
-            order=order,
-            representation=representation,
-        )
 
-    @mcp.tool(name="memory_query")
+    @service_tool("query", positional=('query',),nullable=('subject',), read_only=True)
     def memory_query(
         query: str,
         kinds: Optional[List[str]] = None,
@@ -143,11 +156,8 @@ def build_mcp_server(service: Optional[MemdslMCPService] = None, **service_kwarg
         max_bytes: int = 16384,
     ) -> dict:
         """Query memory into MUST/SHOULD/CONTEXT/PROVISIONAL/CONFLICT/MISSING layers."""
-        return svc.query(
-            query, kinds=kinds, types=types,
-            subject=subject or None, limit=limit, max_bytes=max_bytes)
 
-    @mcp.tool(name="memory_trace")
+    @service_tool("trace", positional=('anchors',),nullable=('cursor',), read_only=True)
     def memory_trace(
         anchors: List[str],
         direction: str = "outgoing",
@@ -161,20 +171,8 @@ def build_mcp_server(service: Optional[MemdslMCPService] = None, **service_kwarg
         include_quarantined_metadata: bool = False,
     ) -> dict:
         """Traverse explicit relations with deterministic BFS and hard depth/node/edge/byte budgets; graph connectivity is not proof."""
-        return svc.trace(
-            anchors,
-            direction=direction,
-            relations=relations,
-            max_depth=max_depth,
-            max_nodes=max_nodes,
-            max_edges=max_edges,
-            max_bytes=max_bytes,
-            cursor=cursor or None,
-            include_provisional=include_provisional,
-            include_quarantined_metadata=include_quarantined_metadata,
-        )
 
-    @mcp.tool(name="memory_check")
+    @service_tool("check", positional=('task', 'candidate'),nullable=('subject', 'scope'), read_only=True)
     def memory_check(
         task: str,
         candidate: str,
@@ -184,25 +182,28 @@ def build_mcp_server(service: Optional[MemdslMCPService] = None, **service_kwarg
         max_bytes: int = 16384,
     ) -> dict:
         """Preflight a proposed action or draft against applicable MUST constraints."""
-        return svc.check(
-            task, candidate,
-            subject=subject or None,
-            scope=scope or None,
-            exceptions=exceptions,
-            max_bytes=max_bytes,
-        )
 
-    @mcp.tool(name="memory_types")
+    if getattr(svc, "intent_tools_enabled", False):
+        @service_tool("bind_intent", positional=("task",), omit_false=("include_descriptions",), read_only=True)
+        def memory_bind_intent(
+            task: str, worlds: Optional[List[List[str]]] = None, request_id: str = "",
+            no_activity: bool = False, out_of_scope: bool = False, include_descriptions: bool = False,
+        ) -> dict:
+            """List visible activity IDs for the task. Set include_descriptions=true to read their domain, action and object when interpreting IDs. With the same task and request_id, submit feasible lists of activities. Alternatives are separate lists. An empty list inside worlds means unknown. Set no_activity only for confirmed withdrawal of all work. Save the record for checking drafts."""
+
+        @service_tool("check_record", positional=("task", "candidate"), read_only=True)
+        def memory_check_record(task: str, candidate: str, record: Dict[str, Any]) -> dict:
+            """Replay the complete record returned by memory_bind_intent on this task. Inspect status for allow, block or needs_review. Reuse the exact record for subsequent drafts."""
+
+    @service_tool("list_types")
     def memory_types() -> dict:
         """List loaded domain memory types, runtime roles, capabilities, and required fields."""
-        return svc.list_types()
 
-    @mcp.tool(name="memory_explain")
+    @service_tool("explain", positional=('id',), read_only=True)
     def memory_explain(id: str, max_bytes: int = 16384) -> dict:
         """Show one declaration with its evidence, relations, and reverse references."""
-        return svc.explain(id, max_bytes=max_bytes)
 
-    @mcp.tool(name="memory_list")
+    @service_tool("list_declarations", nullable=('kind', 'memory_type', 'subject', 'cursor'), read_only=True)
     def memory_list(
         kind: str = "",
         memory_type: str = "",
@@ -214,31 +215,18 @@ def build_mcp_server(service: Optional[MemdslMCPService] = None, **service_kwarg
         include_quarantined_metadata: bool = True,
     ) -> dict:
         """Browse declarations, optionally filtered by memory type or subject."""
-        return svc.list_declarations(
-            kind=kind or None,
-            memory_type=memory_type or None,
-            subject=subject or None,
-            include_inactive=include_inactive,
-            limit=limit,
-            max_bytes=max_bytes,
-            cursor=cursor or None,
-            include_quarantined_metadata=include_quarantined_metadata,
-        )
 
-    @mcp.tool(name="memory_lint")
+    @service_tool("lint_workspace")
     def memory_lint() -> dict:
         """Lint the memory workspace and report diagnostics."""
-        return svc.lint_workspace()
 
-    @mcp.tool(name="memory_propose")
+    @service_tool("propose", positional=('source',))
     def memory_propose(source: str, reason: str = "") -> dict:
         """Submit one declaration to governed review. Pending writes stay invisible; narrowly opted-in candidate assertions may be policy-approved only from host-verified evidence."""
-        return svc.propose(source, reason=reason)
 
-    @mcp.tool(name="memory_review_list")
+    @service_tool("list_proposals")
     def memory_review_list(status: str = "pending", limit: int = 50) -> dict:
         """List review proposals and routing metadata (pending/approved/rejected/all). High-risk, sampled, and superseding decisions remain human-reviewed."""
-        return svc.list_proposals(status=status, limit=limit)
 
     @mcp.prompt(name="memdsl_task_brief")
     def memdsl_task_brief(task: str = "") -> str:
@@ -296,7 +284,7 @@ def inspection_payload(service: MemdslMCPService) -> dict:
     return {
         "ok": bool(status.get("ok") and lint_result.get("ok")),
         "server": SERVER_NAME,
-        "tools": list(TOOL_NAMES),
+        "tools": list(getattr(service, "tool_names", TOOL_NAMES)),
         "status": status,
         "lint": lint_result,
     }
@@ -313,6 +301,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--scopes", default="",
         help=("comma-separated scopes (default: read:summary,read:search,"
               "write:candidate; add write:auto explicitly for policy routing)"))
+    parser.add_argument(
+        "--intent-catalog", metavar="FILE",
+        help="trusted host activity catalog for opt-in record binding and replay (requires read:search and host:intent)")
     parser.add_argument(
         "--client", default="",
         help=("host-authenticated client id used by review policy "
@@ -335,13 +326,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     try:
-        service = MemdslMCPService(
+        intent_catalog = None
+        if args.intent_catalog:
+            with open(args.intent_catalog, encoding="utf-8") as handle:
+                intent_catalog = json.load(handle)
+            if not isinstance(intent_catalog, dict):
+                raise ValueError("expected a JSON intent catalog object")
+        service = _TransportService(
             workspaces,
             scopes=args.scopes or None,
             staging=args.staging or None,
             client_name=args.client or "",
+            intent_catalog=intent_catalog,
         )
-    except (ValueError, FileNotFoundError) as exc:
+    except (ValueError, OSError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
 
@@ -350,6 +348,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(_json(payload))
         return 0 if payload["ok"] else 1
 
+    # Dedicated Windows stdio reads use the process account. Embedded callers
+    # keep their own thread identity and file access context.
+    service._parallel_source_reads = os.name == "nt"
     try:
         server = build_mcp_server(service=service)
     except RuntimeError as exc:

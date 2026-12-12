@@ -18,6 +18,7 @@ from memdsl.model import EDGE_LIFECYCLE_ACTIONS, Workspace
 from memdsl.parser import parse_text
 from memdsl.review import ReviewStore
 from memdsl.view import ResolvedView, access_policy_readable, resolve_view
+from memdsl.view import _bound_source_view as _source_context
 
 
 EDGE_CATALOG_SCHEMA = "memdsl.explicit_edges.experimental.v1"
@@ -36,18 +37,11 @@ def build_explicit_edge_catalog(
     if relation_filter and compiled.workspace.registry.resolve_edge_relation(
             relation_filter) is None:
         raise ValueError(f"unknown explicit Edge relation: {relation_filter}")
-    readable_nodes = {
-        item.id
-        for item in view.authoritative
-        if view.enforcement_active or not item.access_policy
-    }
     edges = [
         edge
         for edge in compiled.explicit_edges
         if include_inactive or edge.authoritative
-        if edge.source_id in readable_nodes
-        if edge.target_id in readable_nodes
-        if access_policy_readable(edge.access_policy, view.context)
+        if _edge_readable(edge, view)
         if not relation_filter or edge.relation == relation_filter
     ]
     return {
@@ -81,12 +75,10 @@ def explain_explicit_edge(
     source: Union[WorkspaceInput, ResolvedView], edge_id: str,
 ) -> dict:
     """Explain one stable explicit Edge id and its append-only lifecycle events."""
-    compiled, _view = _source_context(source)
-    catalog = build_explicit_edge_catalog(source, include_inactive=True)
+    compiled, view = _source_context(source)
     canonical = _canonical_edge_id(edge_id)
-    payload_by_id = {item["id"]: item for item in catalog["edges"]}
-    edge_payload = payload_by_id.get(canonical)
-    if edge_payload is None:
+    edge = compiled.explicit_edges_by_id.get(canonical)
+    if edge is None or not _edge_readable(edge, view):
         return {
             "ok": False,
             "schema_version": EDGE_EXPLAIN_SCHEMA,
@@ -95,16 +87,16 @@ def explain_explicit_edge(
             "boundary": "No Edge authority may be inferred from a missing id.",
             "next_actions": ["List explicit Edges and use an exact stable id."],
         }
-    legacy_origins = [
+    edge_payload = _edge_payload(edge, hide_paths=view.enforcement_active)
+    legacy_origins = sorted(
         item.edge_id
         for item in compiled.outgoing.get(edge_payload["source_id"], ())
         if item.status == "resolved"
         if item.relation == edge_payload["relation"]
         if item.target_id == edge_payload["target_id"]
-    ]
-    edge_payload["origin_ids"] = [canonical] + sorted(legacy_origins)
-    edge_payload["provenance"] = ["explicit_edge"] + [
-        "legacy_node_relation" for _item in sorted(legacy_origins)]
+    )
+    edge_payload["origin_ids"] = [canonical] + legacy_origins
+    edge_payload["provenance"] = ["explicit_edge"] + ["legacy_node_relation"] * len(legacy_origins)
     return {
         "ok": True,
         "schema_version": EDGE_EXPLAIN_SCHEMA,
@@ -223,6 +215,16 @@ def confirm_edge_proposal(
     )
 
 
+def _edge_readable(edge: CompiledExplicitEdge, view: ResolvedView) -> bool:
+    for endpoint in (edge.source_id, edge.target_id):
+        node = view.compiled.resolved_by_id.get(endpoint)
+        if node is None or view.lane_for(node) != "authoritative":
+            return False
+        if not view.enforcement_active and node.access_policy:
+            return False
+    return access_policy_readable(edge.access_policy, view.context)
+
+
 def _edge_payload(edge: CompiledExplicitEdge, *, hide_paths: bool = False) -> dict:
     return {
         "id": edge.edge_id,
@@ -254,15 +256,6 @@ def _edge_payload(edge: CompiledExplicitEdge, *, hide_paths: bool = False) -> di
             "line": edge.line,
         },
     }
-
-
-def _source_context(source):
-    if isinstance(source, ResolvedView):
-        if source.compiled is None:
-            raise ValueError("ResolvedView is not bound to a compiled workspace")
-        return source.compiled, source
-    compiled = ensure_compiled(source)
-    return compiled, resolve_view(compiled)
 
 
 def _canonical_edge_id(value: str) -> str:
