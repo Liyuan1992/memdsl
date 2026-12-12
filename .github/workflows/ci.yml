@@ -16,6 +16,13 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+        # setup-python provides 3.9 on Ubuntu 24.04 but not on 26.04.
+        exclude:
+          - os: ubuntu-latest
+            python-version: "3.9"
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.9"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -34,7 +41,7 @@ jobs:
           python -m compileall -q src tests scripts
           python scripts/release_checks.py python39-ast
       - name: Verify MCP dependency marker
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.9'
+        if: runner.os == 'Linux' && matrix.python-version == '3.9'
         shell: python
         run: |
           from importlib.metadata import requires
