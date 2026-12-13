@@ -1,0 +1,19 @@
+tests/test_public_api.py
+  s_ec6e561f42a92a::t_14295e832bf3fc 4-9
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d3fe218faae63b4f2cf7b3782e403c048414eba0",
+  "prompts": {},
+  "sessions": {
+    "s_ec6e561f42a92a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26d6b-276e-76e1-9c39-04ed75e87665",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "liyuan199289 <liyuan199289@gmail.com>"
+    }
+  }
+}
