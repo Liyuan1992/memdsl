@@ -1,0 +1,12 @@
+{"id":"same-word-archive","query":"shipment","scope":"archive","limit":1,"expect":{"status":"ok","context":["fact:archives"],"must":["boundary:privacy"],"forbid":["fact:frames","boundary:wrapping"]}}
+{"id":"same-word-gallery","query":"shipment","scope":"gallery","limit":1,"expect":{"status":"ok","context":["fact:frames"],"must":["boundary:privacy","boundary:wrapping"],"forbid":["fact:archives"]}}
+{"id":"limited-advice","query":"展览海报怎么配色","scope":"gallery","types":["preference"],"limit":1,"expect":{"status":"ok","should":["preference:colors"],"must":["boundary:wrapping","boundary:privacy"],"forbid":["fact:frames"]}}
+{"id":"mixed-alias","query":"查看Wind-farm进展","scope":"energy","expect":{"status":"ok","context":["fact:lighthouse"]}}
+{"id":"alias-in-word","query":"quarterly chart","expect":{"status":"no_match","forbid":["fact:frames","preference:colors","boundary:wrapping"]}}
+{"id":"alias-other-scope","query":"wind farm","scope":"archive","expect":{"status":"no_match","forbid":["fact:lighthouse"]}}
+{"id":"current-revision","query":"货船码头在哪","scope":"harbor","expect":{"status":"ok","context":["fact:dock_new"],"forbid":["fact:dock_old"]}}
+{"id":"superseded-only","query":"东岸","scope":"harbor","expect":{"status":"no_match","forbid":["fact:dock_old"]}}
+{"id":"unconfirmed","query":"夜航试点","scope":"harbor","expect":{"status":"provisional_only","provisional":["fact:ferry_trial"]}}
+{"id":"withdrawn","query":"paddleboat","scope":"harbor","expect":{"status":"no_match","forbid":["fact:withdrawn"]}}
+{"id":"zero-budget","query":"shipment","scope":"gallery","limit":0,"types":["fact"],"expect":{"must":["boundary:wrapping","boundary:privacy"],"forbid":["fact:frames","fact:archives"]}}
+{"id":"subject-only","query":"lookup","subject":"Beacon","scope":"energy","types":["fact"],"expect":{"status":"ok","context":["fact:lighthouse"],"forbid":["fact:frames"]}}

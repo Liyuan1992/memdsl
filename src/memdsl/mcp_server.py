@@ -30,7 +30,8 @@ SERVER_NAME = "memdsl"
 SERVER_INSTRUCTIONS = (
     "memdsl serves agent memory written as .mem source files. Call "
     "memory_catalog at session start for bounded module/type/subject/status "
-    "navigation, then call memory_query with the task's key "
+    "navigation. If the task identifies a known scope, pass it to memory_query "
+    "and memory_check. Call memory_query with the task's key "
     "nouns and obey the layered contract: MUST items are active hard "
     "constraints, SHOULD items are active guidance, CONTEXT items are active "
     "assertions, and PROVISIONAL items are non-active, unconfirmed candidates "
@@ -43,7 +44,10 @@ SERVER_INSTRUCTIONS = (
     "proof of absence: check search_trace for filter exclusions, re-query "
     "with retry_queries/vocabulary_suggestions, continue the Catalog cursor, or "
     "browse memory_list and the "
-    "raw memdsl://file/{file_id} sources. Use memory_trace for bounded explicit "
+    "raw memdsl://file/{file_id} sources. If results only match a topic word "
+    "or miss the requested action, retry with synonyms for the object and action "
+    "in the same scope. Verify each hit against the original question. "
+    "Use memory_trace for bounded explicit "
     "incoming/outgoing relation navigation; connectivity is not proof. Call "
     "memory_explain on a "
     "declaration id before citing it as evidence. Before returning or acting "
@@ -143,8 +147,9 @@ def build_mcp_server(service: Optional[MemdslMCPService] = None, **service_kwarg
         cursor: str = "",
         order: str = "asc",
         representation: str = "structured",
+        scope: Optional[str] = None,
     ) -> dict:
-        """Read bounded Catalog pages filtered by module, type, subject, or lifecycle status."""
+        """Read bounded Catalog pages filtered by module, type, subject, exact scope or status."""
 
     @service_tool("query", positional=('query',),nullable=('subject',), read_only=True)
     def memory_query(
@@ -154,8 +159,9 @@ def build_mcp_server(service: Optional[MemdslMCPService] = None, **service_kwarg
         subject: str = "",
         limit: int = 8,
         max_bytes: int = 16384,
+        scope: Optional[str] = None,
     ) -> dict:
-        """Query memory into MUST/SHOULD/CONTEXT/PROVISIONAL/CONFLICT/MISSING layers."""
+        """Query MUST/SHOULD/CONTEXT/PROVISIONAL/CONFLICT/MISSING. Pass an exact scope for project-specific retrieval."""
 
     @service_tool("trace", positional=('anchors',),nullable=('cursor',), read_only=True)
     def memory_trace(
@@ -172,12 +178,12 @@ def build_mcp_server(service: Optional[MemdslMCPService] = None, **service_kwarg
     ) -> dict:
         """Traverse explicit relations with deterministic BFS and hard depth/node/edge/byte budgets; graph connectivity is not proof."""
 
-    @service_tool("check", positional=('task', 'candidate'),nullable=('subject', 'scope'), read_only=True)
+    @service_tool("check", positional=('task', 'candidate'),nullable=('subject',), read_only=True)
     def memory_check(
         task: str,
         candidate: str,
         subject: str = "",
-        scope: str = "",
+        scope: Optional[str] = None,
         exceptions: Optional[List[str]] = None,
         max_bytes: int = 16384,
     ) -> dict:
@@ -199,9 +205,9 @@ def build_mcp_server(service: Optional[MemdslMCPService] = None, **service_kwarg
     def memory_types() -> dict:
         """List loaded domain memory types, runtime roles, capabilities, and required fields."""
 
-    @service_tool("explain", positional=('id',), read_only=True)
-    def memory_explain(id: str, max_bytes: int = 16384) -> dict:
-        """Show one declaration with its evidence, relations, and reverse references."""
+    @service_tool("explain", positional=('id',), omit_false=("impact",), read_only=True)
+    def memory_explain(id: str, max_bytes: int = 16384, impact: bool = False) -> dict:
+        """Show evidence and relations. Set impact=true for revision history and downstream dependencies."""
 
     @service_tool("list_declarations", nullable=('kind', 'memory_type', 'subject', 'cursor'), read_only=True)
     def memory_list(
@@ -213,8 +219,9 @@ def build_mcp_server(service: Optional[MemdslMCPService] = None, **service_kwarg
         max_bytes: int = 16384,
         cursor: str = "",
         include_quarantined_metadata: bool = True,
+        scope: Optional[str] = None,
     ) -> dict:
-        """Browse declarations, optionally filtered by memory type or subject."""
+        """Browse declarations filtered by memory type, subject or exact scope. Follow next_cursor on partial pages."""
 
     @service_tool("lint_workspace")
     def memory_lint() -> dict:

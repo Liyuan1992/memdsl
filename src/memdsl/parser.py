@@ -26,6 +26,7 @@ the v3 feature gate so v1/v2 remain fail-closed.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import json
 import re
 from typing import Any, List, Optional, Tuple
@@ -55,17 +56,19 @@ class _StringList(Token):
 
 
 @dataclass
-class _ScalarField(Token):
-    item: str
+class _PackedField(Token):
+    item: Any
+    item_kind: str = "string"
 
 
 _PUNCT = frozenset("{}[]:,")
+_AUTHORITY_FIELDS = frozenset({"lifecycle", "status", "as_of", "valid_until", "evidence"})
 _ATOM = re.compile(r'[^ \t\r\n#{}\[\]:,"(]+')
-# Collapse a common field prefix into the same individual tokens. Restrict
-# the optional value to a simple single-line string; the full scanner handles
-# escaped and multiline strings and all non-string values.
-_SIMPLE_FIELD = re.compile(
-    r'([^ \t\r\n#{}\[\]:,"(]+)[ \t]*:[ \t]*(?:"([^"\\\r\n]*)")?')
+# Pack simple string and atom fields. A bare atom must end at a token
+# boundary (never before a call's opening parenthesis or within its name).
+_ATOM_OR_FIELD = re.compile(
+    r'([^ \t\r\n#{}\[\]:,"(]+)(?:[ \t]*:[ \t]*'
+    r'(?:"([^"\\\r\n]*)"|([^ \t\r\n#{}\[\]:,"(]+)(?=[ \t\r\n#{}\[\]:,"]|\Z))?)?')
 _QUOTED = re.compile(r'"([^"\\]*(?:\\[\s\S][^"\\]*)*)"')
 _ESCAPED = re.compile(r'\\([\s\S])')
 _ESCAPES = {"n": "\n", "t": "\t"}
@@ -76,6 +79,17 @@ _GAP = r"[ \t\r\n]*"
 _STRING_LIST = re.compile(r"\[" + _GAP + _JSON_STRING + "(?:" + _GAP + "," +
                           _GAP + _JSON_STRING + ")*" + _GAP + r"\]")
 _ARRAY_READER = json.JSONDecoder(strict=False)
+
+
+def _pack_list(tokens, text, start, line, key=None):
+    value, end = _ARRAY_READER.raw_decode(text, start)
+    if key is None:
+        tokens.append(_StringList("punct", "[", line, value))
+    else:
+        tokens.append(_PackedField("atom", key, line, value, "list"))
+    line += text.count("\n", start, end)
+    tokens.append(Token("punct", "]", line))
+    return end, line
 
 
 def _tokenize(text: str, file: str, *, pack_fields: bool = False) -> List[Token]:
@@ -96,11 +110,7 @@ def _tokenize(text: str, file: str, *, pack_fields: bool = False) -> List[Token]
             i = n if newline < 0 else newline
             continue
         if pack_string_lists and ch == "[" and _STRING_LIST.match(text, i):
-            value, end = _ARRAY_READER.raw_decode(text, i)
-            tokens.append(_StringList("punct", "[", line, value))
-            line += text.count("\n", i, end)
-            tokens.append(Token("punct", "]", line))
-            i = end
+            i, line = _pack_list(tokens, text, i, line)
             continue
         if ch in _PUNCT:
             tokens.append(Token("punct", ch, line))
@@ -118,16 +128,19 @@ def _tokenize(text: str, file: str, *, pack_fields: bool = False) -> List[Token]
             i = quoted.end()
             continue
         if ch != "(":
-            field = _SIMPLE_FIELD.match(text, i) if pack_fields else None
-            if field is not None:
+            field = (_ATOM_OR_FIELD if pack_fields else _ATOM).match(text, i)
+            i = field.end()
+            if pack_fields and i > field.end(1):
                 if field[2] is not None:
-                    tokens.append(_ScalarField("atom", field[1], line, field[2]))
+                    tokens.append(_PackedField("atom", field[1], line, field[2]))
+                elif field[3] is not None:
+                    tokens.append(_PackedField("atom", field[1], line, field[3], "atom"))
+                elif i < n and text[i] == "[" and _STRING_LIST.match(text, i):
+                    i, line = _pack_list(tokens, text, i, line, field[1])
                 else:
                     tokens.append(Token("atom", field[1], line))
                     tokens.append(Token("punct", ":", line))
-                i = field.end()
                 continue
-            i = _ATOM.match(text, i).end()
         if text.startswith("(", i):
             # A call-like atom includes its balanced parentheses verbatim.
             i += 1
@@ -211,12 +224,14 @@ class _Parser:
             last_line = self.tokens[-1].line if self.tokens else 0
             raise ParseError("unexpected end of file", self.file, last_line)
         tok = self.tokens[self.pos]
-        if isinstance(tok, _ScalarField):
+        if isinstance(tok, _PackedField):
             # A field-shaped sequence outside a block still has the original
             # three-token grammar and diagnostics.
+            value = (_StringList("punct", "[", tok.line, tok.item)
+                     if tok.item_kind == "list" else Token(tok.item_kind, tok.item, tok.line))
             self.tokens[self.pos:self.pos + 1] = (
                 Token("atom", tok.value, tok.line), Token("punct", ":", tok.line),
-                Token("string", tok.item, tok.line))
+                value)
             self.end += 2
             tok = self.tokens[self.pos]
         self.pos += 1
@@ -255,33 +270,40 @@ class _Parser:
             item.module = doc.module
         return doc
 
-    def _parse_block(self) -> dict:
+    def _parse_block(self, parent=None) -> dict:
         self._expect_punct("{")
         fields: dict = {}
         while True:
             tok = self._peek()
             if tok is None:
                 raise ParseError("unterminated block", self.file, self.tokens[-1].line)
-            if isinstance(tok, _ScalarField):
-                fields[tok.value] = tok.item
-                self.pos += 1
-                continue
             if tok.kind == "punct" and tok.value == "}":
                 self._next()
                 return fields
-            key_tok = self._next()
-            if key_tok.kind != "atom":
-                raise ParseError(f"expected field name, got '{key_tok.value}'", self.file, key_tok.line)
-            sep = self._peek()
-            if sep is not None and sep.kind == "punct" and sep.value == ":":
-                self._next()
-                fields[key_tok.value] = self._parse_value()
-            elif sep is not None and sep.kind == "punct" and sep.value == "{":
-                fields[key_tok.value] = self._parse_block()
+            if isinstance(tok, _PackedField):
+                # Packed lists retain their closing bracket for diagnostics.
+                self.pos += 2 if tok.item_kind == "list" else 1
+                value = tok.item
             else:
-                got = sep.value if sep else "end of file"
-                raise ParseError(f"expected ':' or '{{' after '{key_tok.value}', got '{got}'",
-                                 self.file, key_tok.line)
+                self._next()
+                if tok.kind != "atom":
+                    raise ParseError(f"expected field name, got '{tok.value}'", self.file, tok.line)
+                sep = self._peek()
+                if sep is not None and sep.kind == "punct" and sep.value == ":":
+                    self._next()
+                    value = self._parse_value()
+                elif sep is not None and sep.kind == "punct" and sep.value == "{":
+                    value = self._parse_block(tok.value)
+                else:
+                    got = sep.value if sep else "end of file"
+                    raise ParseError(f"expected ':' or '{{' after '{tok.value}', got '{got}'",
+                                     self.file, tok.line)
+            key = tok.value
+            if (key in fields and fields[key] != value and (
+                    (parent in (None, "lifecycle") and key in _AUTHORITY_FIELDS)
+                    or (parent == "evidence" and key in {"source", "quote"}))):
+                raise ParseError(f"conflicting values for '{key}'", self.file, tok.line)
+            fields[key] = value
 
     def _parse_value(self) -> Any:
         tok = self._peek()
@@ -322,3 +344,46 @@ def parse_file(path: str) -> Document:
     """Parse a `.mem` file into a Document."""
     with open(path, "r", encoding="utf-8") as f:
         return parse_text(f.read(), file=path)
+
+
+def _copy_container(value):
+    if type(value) is list:
+        return [v if type(v) is str else _copy_container(v) for v in value]
+    return {k: v if type(v) is str else _copy_container(v) for k, v in value.items()}
+
+
+def _copy_document(doc):
+    # Never share mutable source records or nested fields across compiles.
+    # SourceStatement objects are frozen and contain only immutable scalars.
+    def copy_records(records):
+        return [type(r)(r.kind, r.name, _copy_container(r.fields), r.file, r.line, r.module)
+                for r in records]
+
+    return Document(doc.module, doc.uses.copy(), copy_records(doc.declarations),
+                    copy_records(doc.explicit_edges), copy_records(doc.edge_events),
+                    doc.file, doc.module_statements.copy(), doc.use_statements.copy())
+
+
+class _SyntaxCache:
+    """One load attempt. Only publish entries after a stable compile."""
+
+    def __init__(self, previous):
+        self.previous = previous
+        self.entries = {}
+        self.remaining = 16 * 1024 * 1024  # budget in UTF-8 source bytes
+
+    def read(self, path):
+        with open(path, "r", encoding="utf-8") as stream:
+            text = stream.read()
+        if len(text) > self.remaining or len(self.entries) >= 1024:
+            return parse_text(text, file=path)
+        encoded = text.encode("utf-8")
+        if len(encoded) > self.remaining:
+            return parse_text(text, file=path)
+        self.remaining -= len(encoded)
+        digest = hashlib.sha256(encoded).digest()
+        entry = self.previous.get(path)
+        if entry is None or entry[0] != digest:
+            entry = (digest, parse_text(text, file=path))
+        self.entries[path] = entry
+        return _copy_document(entry[1])

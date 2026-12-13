@@ -12,17 +12,19 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from collections import Counter
 from difflib import SequenceMatcher
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from memdsl._wire import clip_text as _clip
 from memdsl.authority import current_declarations
-from memdsl.compiler import WorkspaceInput, ensure_compiled
+from memdsl.compiler import WorkspaceInput, ensure_compiled, supersession_heads
+from memdsl.compliance import applicable_constraints_from
 from memdsl.lexical import query_terms
 from memdsl.model import _declaration_fields, Declaration
-from memdsl.view import ResolvedView, resolve_view
+from memdsl.view import ResolvedView, _expired, _readable, _validate_scope, resolve_view
 
 EVIDENCE_PACK_SCHEMA = "memdsl.evidence_pack.v1"
 RESOLVED_EVIDENCE_PACK_SCHEMA = "memdsl.evidence_pack.v2"
@@ -71,6 +73,7 @@ class EvidencePack:
     status: str = "ok"
     view: Dict = field(default_factory=dict)
     quarantine: List[dict] = field(default_factory=list)
+    review_hints: List[dict] = field(default_factory=list)
 
     # ---- rendering ----
 
@@ -89,11 +92,13 @@ class EvidencePack:
             for item in items:
                 declaration = item.declaration if title in {"CONTEXT", "PROVISIONAL"} else item
                 detail = ""
+                if declaration.id == self.trace.get("via_revision"):
+                    detail = " (current revision found through earlier wording)"
                 if title == "MUST" and "exceptions" in declaration.fields:
                     detail = f" (exceptions: {declaration.fields['exceptions']})"
                 elif title == "CONTEXT" and declaration.has_capability("temporal"):
                     if declaration.lifecycle.get("as_of"):
-                        detail = f" (as_of {declaration.lifecycle['as_of']})"
+                        detail += f" (as_of {declaration.lifecycle['as_of']})"
                 lines.append(f"- [{declaration.id}] {declaration.claim_text}"
                              f"{detail}{_render_lifecycle(declaration)}")
         if self.conflicts:
@@ -103,6 +108,11 @@ class EvidencePack:
                 lines.append(
                     f"- [{d.id}] conflicts_with [{target}]"
                     f"{_render_lifecycle(d)}")
+        if self.review_hints:
+            lines.extend(["", "REVIEW BEFORE USE"])
+            for hint in self.review_hints:
+                related = ", ".join(f"[{key}]" for key in hint["related_ids"])
+                lines.append(f"- [{hint['id']}] {hint['code']} {related}")
         if self.missing:
             lines.append("")
             lines.append("MISSING")
@@ -147,6 +157,8 @@ class EvidencePack:
             "missing": self.missing,
             "search_trace": self.trace,
         }
+        if self.review_hints:
+            payload["review_hints"] = self.review_hints
         if self.schema_version != EVIDENCE_PACK_SCHEMA:
             payload.update({
                 "status": self.status,
@@ -194,10 +206,40 @@ def _scored_sort_key(scored: ScoredDeclaration) -> tuple:
     )
 
 
+def _scope_vocabulary_source(
+    view: ResolvedView, scope: str, *, constraints: Iterable[Declaration] = (),
+) -> Tuple[Declaration, ...]:
+    """Keep shared names referenced by visible local memory or unscoped rules."""
+    local = tuple(
+        d for d in view.compiled.by_scope.get(scope, ())
+        if d.scope == scope and view.lane_for(d) == "authoritative"
+        and _readable(d, view.context)
+    )
+    subjects = {d.subject for d in local if d.subject and view.compiled.subject_is_routable(d)}
+    # A task with no local facts can still name the subject of a hard rule.
+    # Only alias routing requests these extra names, never miss suggestions.
+    subjects.update(
+        d.subject for d in constraints if d.scope is None and d.subject
+        and view.compiled.subject_is_routable(d) and _readable(d, view.context)
+    )
+    if not subjects:
+        return local
+    shared = (
+        d for d in view.authoritative
+        if d.scope in (None, "global") and d.scope != scope
+        and ((d.runtime_role == "symbol" and d.name in subjects)
+             or (d.has_capability("dialect_mapping") and isinstance(d.field("target"), str)
+                 and d.field("target").strip() in subjects))
+        and _readable(d, view.context)
+    )
+    return local + tuple(shared)
+
+
 def _active_alias_map(
     compiled,
     view: ResolvedView,
     enforced: bool,
+    source: Optional[Sequence[Declaration]] = None,
 ) -> Dict[str, List[str]]:
     """Aliases trusted for query routing and MUST relevance.
 
@@ -206,14 +248,17 @@ def _active_alias_map(
     filter local so the older Workspace.alias_map() API retains its behavior.
     """
     amap: Dict[str, List[str]] = {}
+    visible = None if source is None else {id(d) for d in source}
     for alias, declarations in compiled.aliases.items():
         for decl in declarations:
+            if visible is not None and id(decl) not in visible:
+                continue
             if view.lane_for(decl) != "authoritative" or decl.status != "active":
                 continue
             amap.setdefault(alias, []).append(decl.name)
     dialect_aliases = (
-        _dialect_aliases_for_view(compiled, view)
-        if enforced and compiled.dialect_aliases else compiled.dialect_aliases
+        _dialect_aliases_for_view(compiled, view, source)
+        if (enforced or source is not None) and compiled.dialect_aliases else compiled.dialect_aliases
     )
     for phrase, targets in dialect_aliases.items():
         existing = set(amap.get(phrase, ()))
@@ -223,6 +268,49 @@ def _active_alias_map(
     return {phrase: sorted(set(symbols)) for phrase, symbols in amap.items()}
 
 
+_WORD_SEPARATOR = re.compile(r"(?<=\w)[\s‐‑–—-]+(?=\w)")
+
+
+def _ascii_word(char: str) -> bool:
+    return char.isascii() and (char.isalnum() or char == "_")
+
+
+def _contains_alias(text: str, phrase: str) -> bool:
+    # ASCII words need boundaries ("me" must not route "time"). CJK can
+    # adjoin either end without a space, as it can in lexical.query_terms.
+    start = text.find(phrase)
+    while start >= 0:
+        end = start + len(phrase)
+        if ((not start or not _ascii_word(phrase[0]) or not _ascii_word(text[start - 1]))
+                and (end == len(text) or not _ascii_word(phrase[-1]) or not _ascii_word(text[end]))):
+            return True
+        start = text.find(phrase, start + 1)
+    return False
+
+
+def _matched_aliases(amap, query: str) -> Dict[str, List[str]]:
+    text = query.lower()
+    normalized = _WORD_SEPARATOR.sub(" ", text)
+    matches = {}
+    variants = {}
+    for phrase, symbols in amap.items():
+        if not phrase.strip():
+            continue
+        direct = _contains_alias(text, phrase)
+        if direct:
+            matches[phrase] = list(symbols)
+        # Allow AI-lab / AI lab / AI  lab without conflating two symbols
+        # that deliberately use different spellings of the same phrase.
+        if _WORD_SEPARATOR.search(phrase):
+            key = _WORD_SEPARATOR.sub(" ", phrase)
+            if _contains_alias(normalized, key):
+                variants.setdefault(key, []).append((phrase, symbols))
+    for group in variants.values():
+        if not any(phrase in matches for phrase, _ in group) and len({tuple(s) for _, s in group}) == 1:
+            matches.update((phrase, list(symbols)) for phrase, symbols in group)
+    return matches
+
+
 def build_evidence_pack(
     ws: WorkspaceInput,
     query: str,
@@ -230,8 +318,14 @@ def build_evidence_pack(
     subject: Optional[str] = None,
     limit: int = 8,
     types: Optional[List[str]] = None,
+    scope: Optional[str] = None,
 ) -> EvidencePack:
-    """Run an indexed query and build a v0.6-compatible EvidencePack."""
+    """Query active and provisional memory, optionally in one exact scope.
+
+    Scope narrows retrieval before ranking, never global or applicable rules.
+    It is a task selector, not a substitute for access policy enforcement.
+    Strict and quarantine workspaces return the enforced v2 contract.
+    """
     return _build_evidence_pack(
         resolve_view(ws),
         query,
@@ -239,6 +333,7 @@ def build_evidence_pack(
         subject=subject,
         limit=limit,
         types=types,
+        scope=scope,
     )
 
 
@@ -249,6 +344,7 @@ def build_resolved_evidence_pack(
     subject: Optional[str] = None,
     limit: int = 8,
     types: Optional[List[str]] = None,
+    scope: Optional[str] = None,
 ) -> EvidencePack:
     """Build the Phase 5 EvidencePack v2 over an enforced ResolvedView."""
     if not isinstance(view, ResolvedView):
@@ -260,6 +356,7 @@ def build_resolved_evidence_pack(
         subject=subject,
         limit=limit,
         types=types,
+        scope=scope,
         enforced=True,
     )
 
@@ -271,6 +368,7 @@ def _build_evidence_pack_legacy(
     subject: Optional[str] = None,
     limit: int = 8,
     types: Optional[List[str]] = None,
+    scope: Optional[str] = None,
 ) -> EvidencePack:
     """Phase 3 differential oracle using the pre-index full scoring scan."""
     return _build_evidence_pack(
@@ -280,8 +378,65 @@ def _build_evidence_pack_legacy(
         subject=subject,
         limit=limit,
         types=types,
+        scope=scope,
         candidate_mode="legacy",
     )
+
+
+def _revision_fallback(view, candidates, query_terms, scope):
+    """Use earlier wording to locate a unique, readable current replacement.
+
+    Only an uninterrupted linear chain is eligible. Never copy an old
+    assertion, keyword or score into the new version, even in a trace.
+    """
+    compiled = view.compiled
+    terms = set(query_terms)
+    if len(terms) < 2 or not compiled.authoritative_supersedes:
+        return None
+    allowed = {item.id: item for item in candidates
+               if item.runtime_role in {"assertion", "guidance"}
+               and view.lane_for(item) == "authoritative"}
+    if not allowed:
+        return None
+    found = set()
+    # A predecessor with two direct successors cannot pick a winner.
+    # Memoize the result for each linear suffix, including unavailable paths.
+    successors = compiled._successors
+    resolved = {}
+
+    def usable(item):
+        return (item is not None and item.scope == scope and item.status == "active"
+                and _readable(item, view.context) and not _expired(item, view.context.as_of)
+                and view.lane_for(item) in {"authoritative", "excluded"})
+
+    for key in successors:
+        prior = compiled.resolved_by_id[key]
+        if (view.lane_for(prior) != "excluded" or not usable(prior)
+                or prior.runtime_role not in {"assertion", "guidance"}
+                or len(terms.intersection(_terms(prior.claim_text))) < 2):
+            continue
+        path = []
+        while key not in resolved:
+            path.append(key)
+            choices = successors.get(key, ())
+            if not choices:
+                resolved[key] = key if key in allowed else None
+                break
+            if len(choices) != 1:
+                resolved[key] = None
+                break
+            child = compiled.resolved_by_id[choices[0]]
+            if (not usable(child) or child.kind != prior.kind or child.subject != prior.subject):
+                resolved[key] = None
+                break
+            key = child.id
+        for visited in path:
+            resolved[visited] = resolved[key]
+        if resolved[key] is not None:
+            found.add(resolved[key])
+            if len(found) > 1:
+                return None
+    return allowed[found.pop()] if found else None
 
 
 def _build_evidence_pack(
@@ -294,22 +449,23 @@ def _build_evidence_pack(
     types: Optional[List[str]],
     candidate_mode: str = "indexed",
     enforced: bool = False,
+    scope: Optional[str] = None,
 ) -> EvidencePack:
     """Shared EvidencePack semantics over indexed or legacy candidates."""
+    _validate_scope(scope)
     compiled = view.compiled
     if compiled is None:
         raise ValueError("ResolvedView is not bound to a compiled workspace")
-    retrieval = view
-    if view.enforcement_active and not enforced:
-        # The public v1 Python executor uses legacy authority even for an
-        # opted-in workspace. MCP/CLI route such workspaces to v2 instead.
-        retrieval = resolve_view(compiled, replace(view.context, enforcement_mode="report"))
+    # A workspace which opted into enforcement must never be silently
+    # downgraded by a Python caller using the ordinary query entry point.
+    enforced = enforced or view.enforcement_active
     pack = EvidencePack(
         query=query,
         schema_version=(
             RESOLVED_EVIDENCE_PACK_SCHEMA
             if enforced else EVIDENCE_PACK_SCHEMA),
-        view=(view.envelope(include_diagnostics=False) if enforced else {}),
+        view=(view.envelope(include_diagnostics=False, include_quarantined=scope is None)
+              if enforced else {}),
     )
     if enforced and view.blocked:
         pack.status = "compiler_error"
@@ -324,17 +480,27 @@ def _build_evidence_pack(
     query_terms = _terms(query)
 
     # alias resolution: map query words/phrases to canonical symbols
-    amap = (retrieval._snapshot_aliases if retrieval._owned_snapshot and enforced == retrieval.enforcement_active
-            else _active_alias_map(compiled, retrieval, enforced))
-    lowered = query.lower()
-    matched_aliases = {alias: list(symbols) for alias, symbols in amap.items() if alias in lowered}
+    constraints = (view._snapshot_constraints if view._owned_snapshot else tuple(view._live_constraints()))
+    source = (_scope_vocabulary_source(view, scope, constraints=constraints)
+              if scope is not None else None)
+    amap = (view._snapshot_aliases if source is None and view._owned_snapshot
+            and enforced == view.enforcement_active
+            else _active_alias_map(compiled, view, enforced, source))
+    matched_aliases = _matched_aliases(amap, query)
     subject_hits = [symbol for symbols in matched_aliases.values() for symbol in symbols]
     if subject:
         subject_hits.append(subject)
     pack.resolved_subjects = sorted(set(subject_hits))
 
     type_filter = types if types is not None else kinds
-    pool = retrieval._searchable
+    # The scope boundary applies even to negative evidence (e.g. filter
+    # diagnostics). A record in a different project is not a near miss.
+    pool = view._searchable if scope is None else tuple(
+        d for d in compiled.by_scope.get(scope, ())
+        if d.scope == scope and d.runtime_role != "symbol" and d.has_capability("searchable")
+        and view.lane_for(d) in {"authoritative", "provisional"}
+        and _readable(d, view.context)
+    )
     candidates = pool if type_filter is None and subject is None else [
         d for d in pool
         if (type_filter is None or d.kind in type_filter)
@@ -350,7 +516,7 @@ def _build_evidence_pack(
     score_pool = (
         ((d, None) for d in pool) if candidate_mode == "legacy"
         else _indexed_candidate_pool(
-            compiled, retrieval, query_terms, subject_hits)
+            compiled, view, query_terms, subject_hits, pool=pool if scope is not None else None)
     )
     all_scored = (
         _score(
@@ -360,7 +526,7 @@ def _build_evidence_pack(
             subject_routable=compiled.subject_is_routable(d),
             # Python callers can edit Declaration.fields after compilation.
             # Only a transport-owned view is isolated from such mutations.
-            indexed_terms=matched_terms if retrieval._owned_snapshot else None,
+            indexed_terms=matched_terms if view._owned_snapshot else None,
         )
         for d, matched_terms in score_pool
     )
@@ -376,6 +542,15 @@ def _build_evidence_pack(
     # Provisional memory remains bounded, but never competes with active
     # authority for its result slots.
     result_limit = max(0, limit)
+    via_revision = None
+    if (scope is not None and result_limit
+            and not any(s.declaration.status == "active" and s.declaration.runtime_role != "constraint"
+                        for s in matched)):
+        via_revision = _revision_fallback(view, candidates, query_terms, scope)
+        if via_revision is not None:
+            matched.append(ScoredDeclaration(via_revision, 0.0, []))
+            if matched is not all_positive:
+                all_positive.append(matched[-1])
     active_matches = sorted(
         (s for s in matched if s.declaration.status == "active"),
         key=_scored_sort_key,
@@ -384,7 +559,17 @@ def _build_evidence_pack(
         (s for s in matched if s.declaration.status != "active"),
         key=_scored_sort_key,
     )
-    active_hits = active_matches[:result_limit]
+    # Scoped hard rules already have an independent, unbounded MUST lane.
+    # Do not let them crowd out the requested local assertions or guidance.
+    if scope is None:
+        active_hits = active_matches[:result_limit]
+        active_truncated = len(active_matches) > result_limit
+    else:
+        ordinary = [s for s in active_matches if s.declaration.runtime_role != "constraint"]
+        active_hits = [s for s in active_matches if s.declaration.runtime_role == "constraint"]
+        active_hits.extend(ordinary[:result_limit])
+        active_hits.sort(key=_scored_sort_key)
+        active_truncated = len(ordinary) > result_limit
     provisional_hits = provisional_matches[:result_limit]
     pack.provisional.extend(provisional_hits)
     # MISSING is an authoritative lane too.  Provisional matches may be shown
@@ -413,21 +598,41 @@ def _build_evidence_pack(
 
     # MUST: constraints that matched, share subject/scope with hits, or are
     # global. Domain types reach this layer through runtime_role.
-    constraints = (
-        retrieval._snapshot_constraints if retrieval._owned_snapshot
-        else retrieval._live_constraints())
-    for d in constraints:
-        relevant = (
-            d.id in hit_ids
-            or d.scope in hit_scopes
-            or (
-                compiled.subject_is_routable(d)
-                and d.subject in hit_subjects
-            )
-            or d.scope == "global"
+    if scope is not None:
+        # A candidate must not activate a rule. Use all matching active
+        # subjects before ordinary filters and limits, plus explicit routing.
+        hit_subjects.update(subject_hits)
+        hit_subjects.update(
+            s.declaration.subject for s in all_positive
+            if s.declaration.status == "active" and s.declaration.subject
+            and compiled.subject_is_routable(s.declaration)
         )
-        if relevant:
-            pack.must.append(d)
+        unscoped = []
+        for d in constraints:
+            if not _readable(d, view.context):
+                continue
+            if d.scope in ("global", scope):
+                pack.must.append(d)
+            elif d.scope is None:
+                if d.subject in hit_subjects and compiled.subject_is_routable(d):
+                    pack.must.append(d)
+                else:
+                    unscoped.append(d)
+        pack.must.extend(applicable_constraints_from(unscoped, query))
+        pack.must.sort(key=lambda d: d.id)
+    else:
+        for d in constraints:
+            relevant = (
+                d.id in hit_ids
+                or d.scope in hit_scopes
+                or (
+                    compiled.subject_is_routable(d)
+                    and d.subject in hit_subjects
+                )
+                or d.scope == "global"
+            )
+            if relevant:
+                pack.must.append(d)
 
     must_ids = {d.id for d in pack.must}
 
@@ -453,6 +658,7 @@ def _build_evidence_pack(
         )
         for edge in sorted(conflicts, key=lambda edge: edge.ordinal):
             pack.conflicts.append((d, edge.target_ref))
+    pack.review_hints = _review_hints(view, selected_ids)
 
     # MISSING: explicit gaps
     if not has_active_hits:
@@ -488,6 +694,7 @@ def _build_evidence_pack(
                 query_terms,
                 query,
                 include_restricted=enforced,
+                source=_scope_vocabulary_source(view, scope) if scope is not None else None,
             )
         )
     dialect_candidate = _dialect_candidate(
@@ -528,18 +735,25 @@ def _build_evidence_pack(
         "vocabulary_suggestions": vocabulary_suggestions,
         "retry_queries": retry_queries,
         "truncated": bool(
-            len(active_matches) > result_limit
+            active_truncated
             or len(provisional_matches) > result_limit
             or len(excluded_matches) > 5
             or suggestions_truncated
         ),
     }
+    if scope is not None:
+        pack.trace["filters"]["scope"] = scope
+        indexes_used.append("scope_filter")
+    if via_revision is not None:
+        pack.trace["via_revision"] = via_revision.id
+        indexes_used.append("supersedes")
     if enforced:
         quarantined_matches = sorted(
             (
                 _score(item, query_terms, [], subject_routable=False)
                 for item in view.quarantined
                 if item.has_capability("searchable")
+                and (scope is None or (item.scope == scope and _readable(item, view.context)))
             ),
             key=_scored_sort_key,
         )
@@ -573,14 +787,76 @@ def _build_evidence_pack(
     return pack
 
 
-def _dialect_aliases_for_view(compiled, view: ResolvedView) -> dict:
+def _review_hints(view: ResolvedView, selected_ids: set) -> List[dict]:
+    """Expose related risks without adding hits or granting any authority.
+
+    Even in report mode these new hints do not discover restricted records.
+    A conflict can be declared in either direction. CONFLICT itself retains
+    the historical two-selected-endpoints contract and original references.
+    """
+    compiled = view.compiled
+    hints = {}
+
+    def readable(key):
+        item = compiled.resolved_by_id.get(key)
+        return item is not None and _readable(item, view.context)
+
+    def current(key):
+        return readable(key) and view.lane_for(compiled.resolved_by_id[key]) == "authoritative"
+
+    def add(code, key, other):
+        hints.setdefault((code, key), set()).add(other)
+
+    has_revision = False
+    for key in selected_ids:
+        if not current(key):
+            continue
+        for dep in view.inactive_dependencies(key):
+            add("inactive_dependency", key, dep)
+        for edge in compiled.outgoing.get(key, ()):
+            if edge.status != "resolved":
+                continue
+            other = edge.target_id
+            if edge.relation == "conflicts_with" and other not in selected_ids and current(other):
+                add("conflict_outside_selection", key, other)
+            elif edge.relation == "supersedes":
+                has_revision = True
+        for edge in compiled.incoming.get(key, ()):
+            if (edge.relation == "conflicts_with" and edge.source_id not in selected_ids
+                    and current(edge.source_id)):
+                add("conflict_outside_selection", key, edge.source_id)
+
+    if has_revision:
+        # Follow readable paths through historical versions. Intermediates
+        # may themselves have been superseded, while both tips must be live.
+        def follow(key):
+            item = compiled.resolved_by_id[key]
+            return (readable(key) and item.status == "active"
+                    and view.lane_for(item) != "quarantined"
+                    and "expired" not in view.reasons_for(item))
+
+        forks = {d.related_ids[0] for d in view.diagnostics
+                 if d.code == "supersedes_fork" and d.related_ids}
+        for base in forks:
+            if not follow(base):
+                continue
+            heads = {key for key in supersession_heads(compiled, base, can_follow=follow)
+                     if current(key)}
+            if len(heads) > 1 and heads.intersection(selected_ids):
+                hints["supersedes_fork", base] = heads
+    return [{"code": code, "id": key, "related_ids": sorted(related)}
+            for (code, key), related in sorted(hints.items())]
+
+
+def _dialect_aliases_for_view(compiled, view: ResolvedView, source=None) -> dict:
     """Keep Phase 4 dialect routing only when its source remains authoritative."""
+    source = view.authoritative if source is None else source
     authoritative_symbols = {
-        item.name for item in view.authoritative
+        item.name for item in source
         if item.runtime_role == "symbol" and item.status == "active"
     }
     mapping_sources = {}
-    for declaration in view.authoritative:
+    for declaration in source:
         if not declaration.has_capability("dialect_mapping"):
             continue
         phrases = declaration.field("phrases")
@@ -603,37 +879,45 @@ def _indexed_candidate_pool(
     view: ResolvedView,
     terms: Sequence[str],
     subject_hits: Sequence[str],
+    *,
+    pool: Optional[Sequence[Declaration]] = None,
 ) -> Iterable[Tuple[Declaration, Sequence[str]]]:
     postings = {term: compiled.lexical_terms[term] for term in dict.fromkeys(terms)
                 if term in compiled.lexical_terms}
+    allowed = None if pool is None else {id(d) for d in pool}
     if not subject_hits and len(postings) <= 1:
         for term, posting in postings.items():
             for item in posting:
-                if view.lane_for(item) in {"authoritative", "provisional"}:
+                if ((allowed is None and view.lane_for(item) in {"authoritative", "provisional"})
+                        or (allowed is not None and id(item) in allowed)):
                     yield item, (term,)
         return
     selected: Dict[int, List[str]] = {}
     for term, posting in postings.items():
         for item in posting:
+            if allowed is not None and id(item) not in allowed:
+                continue
             matches = selected.setdefault(id(item), [])
             # In-memory callers can include the same declaration object twice.
             if not matches or matches[-1] != term:
                 matches.append(term)
     for subject in dict.fromkeys(subject_hits):
         for declaration in compiled.by_subject.get(subject, ()):
+            if allowed is not None and id(declaration) not in allowed:
+                continue
             if (declaration.runtime_role != "symbol"
                     and declaration.has_capability("searchable")
                     and compiled.subject_is_routable(declaration)):
                 selected.setdefault(id(declaration), [])
-    for item in view._searchable:
+    for item in (view._searchable if pool is None else pool):
         if id(item) in selected:
             yield item, selected[id(item)]
 
 
-def _suggestion_vocabulary(view, include_restricted):
+def _suggestion_vocabulary(view, include_restricted, source=None):
     vocabulary: Dict[Tuple[str, str], set] = {}
     active_symbols = set()
-    for declaration in view.authoritative:
+    for declaration in (view.authoritative if source is None else source):
         if not include_restricted and declaration.access_policy:
             continue
         if declaration.module:
@@ -653,7 +937,9 @@ def _suggestion_vocabulary(view, include_restricted):
                            for alias in aliases if str(alias).strip())
         for phrase, category in phrases:
             vocabulary.setdefault((phrase, category), set()).add(symbol)
-    for phrase, symbols in view.compiled.dialect_targets.items():
+    dialect = (view.compiled.dialect_targets if source is None and not view.enforcement_active
+               else _dialect_aliases_for_view(view.compiled, view, source))
+    for phrase, symbols in dialect.items():
         vocabulary.setdefault((phrase, "dialect"), set()).update(symbols)
     return vocabulary, active_symbols
 
@@ -661,12 +947,13 @@ def _suggestion_vocabulary(view, include_restricted):
 def _vocabulary_suggestions(
     compiled, view: ResolvedView, terms: Sequence[str], query: str, *,
     limit: int = 5, include_restricted: bool = False,
+    source: Optional[Sequence[Declaration]] = None,
 ) -> Tuple[List[dict], List[str], bool]:
     """Suggest active public workspace vocabulary without changing routing."""
-    if view._owned_snapshot and include_restricted == view.enforcement_active:
+    if source is None and view._owned_snapshot and include_restricted == view.enforcement_active:
         vocabulary, active_symbols = view._snapshot_suggestion_vocabulary
     else:
-        vocabulary, active_symbols = _suggestion_vocabulary(view, include_restricted)
+        vocabulary, active_symbols = _suggestion_vocabulary(view, include_restricted, source)
     priority = {"symbol": 0, "alias": 1, "canonical_name": 2, "dialect": 3, "module": 4, "type": 5}
     ranked = []
     qualifying = 0
@@ -767,13 +1054,20 @@ def _suggestion_score(query_term: str, phrase: str, counts=None) -> Tuple[float,
     return SequenceMatcher(None, query_term, phrase).ratio(), "edit_distance"
 
 
-def workspace_vocabulary(ws: WorkspaceInput, limit: int = 50) -> dict:
+def workspace_vocabulary(ws: WorkspaceInput, limit: int = 50, *, scope: Optional[str] = None) -> dict:
     """The words a workspace speaks: subjects, aliases, scopes, types, modules.
 
     A no-match answer is only useful if the agent learns which vocabulary to
     re-ask in; this is that vocabulary, computed from serviceable declarations.
     """
-    active = current_declarations(ensure_compiled(ws))
+    _validate_scope(scope)
+    compiled = ensure_compiled(ws)
+    if scope is not None:
+        active = _scope_vocabulary_source(resolve_view(compiled), scope)
+    elif compiled.enforcement_mode in {"strict", "quarantine"}:
+        active = resolve_view(compiled).authoritative
+    else:
+        active = current_declarations(compiled)
     subjects = []
     for d in active:
         if d.runtime_role != "symbol":
@@ -822,6 +1116,17 @@ def build_memory_map(ws: WorkspaceInput, claim_chars: int = 120) -> dict:
     truncated and carry no evidence: the map is for navigation, not citation.
     """
     compiled = ensure_compiled(ws)
+    if compiled.enforcement_mode in {"strict", "quarantine"}:
+        # The flat map has no authority lanes. Match the enforced CLI/MCP
+        # contract and direct callers to the permission-aware catalog.
+        return {
+            "schema_version": "memdsl.map.v2",
+            "status": "unsupported_view",
+            "declarations": 0,
+            "modules": [],
+            "vocabulary": {},
+            "next_actions": ["Use build_memory_catalog for an enforced workspace."],
+        }
     modules: Dict[str, List[dict]] = {}
     total = 0
     for d in current_declarations(compiled):
@@ -859,6 +1164,8 @@ def build_memory_map(ws: WorkspaceInput, claim_chars: int = 120) -> dict:
 
 def render_memory_map_text(map_data: dict) -> str:
     """Render a memory map as a compact text index for context residence."""
+    if map_data.get("status") == "unsupported_view":
+        return "unsupported_view: " + " ".join(map_data["next_actions"])
     lines = [
         f"# memory map: {map_data['declarations']} declaration(s) "
         f"in {len(map_data['modules'])} module(s)"
@@ -913,15 +1220,24 @@ def render_memory_map_text(map_data: dict) -> str:
 def explain(ws: WorkspaceInput, decl_id: str) -> str:
     """Render one declaration with its relations and evidence."""
     compiled = ensure_compiled(ws)
+    view = resolve_view(compiled) if compiled.enforcement_mode in {"strict", "quarantine"} else None
+    if view is not None and view.blocked:
+        return "compiler_error: repair blocking diagnostics before reading declarations"
     resolution = compiled.resolve_reference(decl_id)
     if resolution.status == "ambiguous":
         return f"declaration '{decl_id}' is ambiguous and cannot be resolved safely"
     d = resolution.declaration
     if d is None:
         return f"declaration '{decl_id}' not found"
+    if view is not None:
+        if not _readable(d, view.context):
+            return "unauthorized"
+        lane = view.lane_for(d)
+        if lane not in {"authoritative", "provisional"}:
+            return f"declaration '{decl_id}' is {lane}"
     lines = [
         f"{d.id}",
-        f"  file:    {d.file}:{d.line}",
+        f"  file:    {os.path.basename(d.file) if view is not None else d.file}:{d.line}",
         f"  module:  {d.module or '(none)'}",
         f"  type:    {d.kind}",
         f"  role:    {d.runtime_role}",
@@ -937,7 +1253,19 @@ def explain(ws: WorkspaceInput, decl_id: str) -> str:
         lines.append(f"  confidence: {d.confidence}")
     if d.claim_text:
         lines.append(f"  claim:   {d.claim_text}")
-    rels = d.relations()
+    if view is None:
+        rels = d.relations()
+        incoming = compiled.legacy_incoming(d)
+    else:
+        # Filter in both directions. Even a readable record can refer to a
+        # private, expired or quarantined target through its raw fields.
+        visible = {item.id for item in view.authoritative + view.provisional}
+        rels = {}
+        for edge in compiled.outgoing.get(d.id, ()):
+            if edge.status == "resolved" and edge.target_id in visible:
+                rels.setdefault(edge.relation, []).append(edge.target_ref)
+        incoming = [edge for edge in compiled.incoming.get(d.id, ())
+                    if edge.status == "resolved" and edge.source_id in visible]
     if rels:
         lines.append("  relations:")
         for rel, targets in rels.items():
@@ -946,7 +1274,7 @@ def explain(ws: WorkspaceInput, decl_id: str) -> str:
     # reverse relations
     reverse = [
         f"    {edge.source_id} --{edge.relation}--> this"
-        for edge in compiled.legacy_incoming(d)
+        for edge in incoming
     ]
     if reverse:
         lines.append("  referenced by:")
@@ -956,7 +1284,7 @@ def explain(ws: WorkspaceInput, decl_id: str) -> str:
         lines.append("  evidence:")
         for k, v in ev.items():
             lines.append(f"    {k}: {v}")
-    if d.access_policy:
+    if view is None and d.access_policy:
         lines.append("  access policy:")
         for k, v in d.access_policy.items():
             lines.append(f"    {k}: {v}")

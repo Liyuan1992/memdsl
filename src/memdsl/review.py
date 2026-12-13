@@ -36,6 +36,7 @@ from typing import Callable, List, Mapping, Optional, Sequence
 
 from memdsl._wire import digest_json as _digest_json
 from memdsl._source_paths import SourceBindings, path_label as _fingerprint_label, source_directories
+from memdsl.compiler import ensure_compiled
 from memdsl.linter import lint
 from memdsl.model import ReviewableSource, Workspace
 from memdsl.parser import ParseError, _document_items, _source_form, parse_text
@@ -53,15 +54,18 @@ from memdsl.policy import (
     requires_human_edge_review,
     verify_workspace_file_quote,
 )
-from memdsl.schema import RESERVED_EDGE_KINDS
+from memdsl.schema import RESERVED_EDGE_KINDS, registry_for_paths
 
 PROPOSAL_SUFFIX = ".mem.proposal"
 PROPOSAL_FILE_MARKER = "<proposal>"
 PROPOSAL_STATUSES = ("pending", "approved", "rejected")
+_DRAFT_PREFIX = "p-draft-"
+_DRAFT_FIELDS = {"head", "slot_hash", "source_hash", "premises_hash",
+                 "workspace_fingerprint", "paths_hash"}
 
 AUDIT_BASE_RESERVED = frozenset({"ts", "action", "proposal_id"})
 APPROVE_AUDIT_RESERVED = AUDIT_BASE_RESERVED | frozenset({
-    "by", "into", "declaration", "forced",
+    "by", "into", "declaration", "forced", "approved_source", "review_fingerprint",
 })
 CORE_AUDIT_ACTIONS = frozenset({
     "propose", "route", "approve", "reject", "no_op", "route_fallback",
@@ -131,6 +135,7 @@ class ValidationResult:
     warnings: List[dict] = field(default_factory=list)
     declaration_id: str = ""
     declaration: Optional[ReviewableSource] = field(default=None, repr=False)
+    _resolved_supersedes: List[str] = field(default_factory=list, repr=False)
 
 
 def staging_dir_for(workspace_paths: Sequence[str], staging: Optional[str] = None) -> str:
@@ -202,7 +207,7 @@ class ReviewStore:
 
     def validate(self, ws: Workspace, source: str) -> ValidationResult:
         """Fail-closed check of one proposed declaration against a workspace."""
-        text = str(source or "").strip()
+        text = _proposal_source(source).strip()
         if not text:
             return ValidationResult(False, errors=[_diag("empty_proposal", "proposal source is empty")])
         try:
@@ -437,6 +442,7 @@ class ReviewStore:
         client: str,
         workspace_paths: Sequence[str],
         write_auto_granted: bool,
+        draft_binding: Optional[dict] = None,
     ) -> dict:
         self.audit_entries(strict=True)
         parsed = _declaration_for_source(ws, source)
@@ -444,13 +450,18 @@ class ReviewStore:
                          write_auto_granted=write_auto_granted)
 
         def on_duplicate(duplicate, declaration):
+            if draft_binding is not None and (
+                    duplicate["existing_status"] != "pending"
+                    or self._draft_binding(duplicate["proposal_id"]) != draft_binding):
+                raise ValueError("duplicate proposal has a different draft binding")
             return self._write_duplicate_audit_locked(
                 duplicate, declaration, base=assess(declaration, warnings_count=0),
                 policy_hash=NO_POLICY_HASH, client=client, reason=reason,
             )
 
         with self._submission_stage(ws, source, parsed, reason=reason, client=client,
-                                    workspace_paths=workspace_paths, on_duplicate=on_duplicate) as (result, created):
+                                    workspace_paths=workspace_paths, on_duplicate=on_duplicate,
+                                    draft_binding=draft_binding) as (result, created):
             if result is None:
                 return created
             assessment = assess(result.declaration, warnings_count=len(result.warnings))
@@ -460,7 +471,8 @@ class ReviewStore:
 
     @contextmanager
     def _submission_stage(self, ws: Workspace, source: str, parsed: Optional[ReviewableSource],
-                          *, reason: str, client: str, workspace_paths: Sequence[str], on_duplicate: Callable):
+                          *, reason: str, client: str, workspace_paths: Sequence[str], on_duplicate: Callable,
+                          draft_binding=None):
         """Yield the validated proposal while its staging lock is held.
 
         Duplicates bypass validation on retries. A second check after validation
@@ -480,13 +492,28 @@ class ReviewStore:
             return
         assert result.declaration is not None
         with _exclusive_file_lock(self.lock_path):
+            if (draft_binding is not None
+                    and workspace_fingerprint(workspace_paths) != draft_binding["workspace_fingerprint"]):
+                raise ValueError("workspace changed during draft submission")
             duplicate = self._exact_duplicate_locked(
                 ws, declaration_content_hash(result.declaration), workspace_paths)
             if duplicate is not None:
                 yield None, on_duplicate(duplicate, result.declaration)
                 return
             yield result, self._stage_validated_locked(
-                result, source, reason=reason, client=client, strict_audit=True)
+                result, source, reason=reason, client=client, strict_audit=True,
+                draft_binding=draft_binding)
+
+    def _draft_binding(self, proposal_id):
+        # A distinct id makes a crash before the propose event fail closed.
+        # Client, reason and other editable headers are display fields only.
+        if not proposal_id.startswith(_DRAFT_PREFIX):
+            return None
+        rows = [e for e in self._audit_entries(strict=True)
+                if e["action"] == "propose" and e["proposal_id"] == proposal_id]
+        if len(rows) != 1 or "draft_binding" not in rows[0]:
+            raise AuditLogError("missing or ambiguous draft binding")
+        return rows[0]["draft_binding"]
 
     def _stage_validated_locked(
         self,
@@ -496,14 +523,15 @@ class ReviewStore:
         reason: str,
         client: str,
         strict_audit: bool,
+        draft_binding=None,
     ) -> dict:
         proposal = Proposal(
-            id=_new_id(),
+            id=(_DRAFT_PREFIX + _new_id()[2:] if draft_binding is not None else _new_id()),
             status="pending",
             created_at=_now_iso(),
             client=_one_line(client),
             reason=_one_line(reason),
-            source=str(source).strip() + "\n",
+            source=_proposal_source(source),
             path="",
         )
         os.makedirs(self.proposals_dir, exist_ok=True)
@@ -512,7 +540,7 @@ class ReviewStore:
         _write_proposal(proposal)
         self._audit_once(
             "propose", proposal.id, strict_audit, client=proposal.client,
-            declaration=result.declaration_id, reason=proposal.reason)
+            declaration=result.declaration_id, reason=proposal.reason, draft_binding=draft_binding)
         return {
             "ok": True,
             "status": "pending_review",
@@ -525,7 +553,7 @@ class ReviewStore:
     def _exact_duplicate_locked(
         self, ws: Workspace, content_hash: str, workspace_paths: Sequence[str] = (),
     ) -> Optional[dict]:
-        approved_content_present = None
+        current_hashes = None
         for proposal in self.list(status="all"):
             if proposal.status not in ("pending", "approved"):
                 continue
@@ -533,16 +561,16 @@ class ReviewStore:
             if (declaration is not None
                     and declaration_content_hash(declaration) == content_hash):
                 if proposal.status == "approved":
-                    if approved_content_present is None:
+                    if current_hashes is None:
                         # Another submit may have approved this proposal since
                         # the caller loaded its workspace. Check source inside
                         # the same lock as the duplicate decision.
                         if workspace_paths:
                             ws = Workspace.load(workspace_paths)
-                        approved_content_present = any(
-                            declaration_content_hash(item) == content_hash
-                            for item in ws.reviewable_sources())
-                    if not approved_content_present:
+                        current_hashes = {declaration_content_hash(item) for item in ws.reviewable_sources()}
+                    approved = (self._decision(proposal.id) or {}).get("approved_source", {})
+                    if (approved.get("proposal_hash", content_hash) != content_hash
+                            or approved.get("content_hash", content_hash) not in current_hashes):
                         continue
                 return {
                     "proposal_id": proposal.id,
@@ -800,6 +828,8 @@ class ReviewStore:
         proposal = self.get(proposal_id)
         if proposal is None:
             return None, {"ok": False, "status": "not_found", "proposal_id": proposal_id}
+        if proposal.id != str(proposal_id).strip():
+            return None, {"ok": False, "status": "proposal_id_mismatch", "proposal_id": proposal_id}
         if proposal.status != "pending":
             return None, {"ok": False, "status": f"already_{proposal.status}", "proposal_id": proposal.id}
         return proposal, None
@@ -825,23 +855,33 @@ class ReviewStore:
         audit_extra: Optional[Mapping[str, object]] = None,
         workspace_paths: Sequence[str] = (),
         expected_fingerprint: str = "",
+        expected_review_fingerprint: str = "",
         automatic_daily_limit: Optional[int] = None,
         expected_evidence_verification: Optional[EvidenceVerification] = None,
         evidence_verifier: Optional[EvidenceVerifier] = verify_workspace_file_quote,
         target_context: bool = False,
     ) -> dict:
+        """Append an approved proposal, or complete an interrupted approval.
+
+        A manual review fingerprint binds the proposal and chosen destination
+        as well as the workspace. The existing policy fingerprint retains its
+        stricter automatic-target, evidence and quota checks.
+        """
         extra = _validated_audit_extra(
             audit_extra, reserved=APPROVE_AUDIT_RESERVED)
         fresh_paths = _normalized_workspace_paths(workspace_paths)
-        if expected_fingerprint:
-            if (not isinstance(expected_fingerprint, str)
-                    or len(expected_fingerprint) != 64
-                    or any(c not in "0123456789abcdef" for c in expected_fingerprint)):
+        if expected_fingerprint and expected_review_fingerprint:
+            raise ValueError("supply only one approval fingerprint")
+        expected_digest = expected_review_fingerprint or expected_fingerprint
+        if expected_digest:
+            field = "expected_review_fingerprint" if expected_review_fingerprint else "expected_fingerprint"
+            if (not isinstance(expected_digest, str)
+                    or len(expected_digest) != 64
+                    or any(c not in "0123456789abcdef" for c in expected_digest)):
                 raise ValueError(
-                    "expected_fingerprint must be a full lowercase SHA-256 digest")
+                    f"{field} must be a full lowercase SHA-256 digest")
             if not fresh_paths:
-                raise ValueError(
-                    "workspace_paths are required with expected_fingerprint")
+                raise ValueError(f"workspace_paths are required with {field}")
         if automatic_daily_limit is not None:
             if (not isinstance(automatic_daily_limit, int)
                     or isinstance(automatic_daily_limit, bool)
@@ -872,6 +912,9 @@ class ReviewStore:
             def failure(status, **fields):
                 return {"ok": False, "status": status, "proposal_id": proposal.id, **fields}
 
+            draft = self._draft_binding(proposal.id)
+            if draft and _digest_json(proposal.source) != draft["source_hash"]:
+                return failure("draft_source_changed")
             proposed_item = _declaration_for_source(ws, proposal.source)
             if (
                 proposed_item is not None
@@ -899,6 +942,14 @@ class ReviewStore:
             elif applied:
                 into_path = proposal._pending_approval["audit"]["into"]
 
+            if draft and not applied and not prior:
+                if not expected_review_fingerprint or target_context:
+                    return failure("draft_review_fingerprint_required")
+                if _draft_paths_hash(fresh_paths) != draft["paths_hash"]:
+                    return failure("draft_workspace_mismatch")
+                if not _draft_destination(into_path, fresh_paths, self.staging_dir):
+                    return failure("invalid_draft_target")
+
             if expected_fingerprint:
                 try:
                     self._validate_automatic_target(into_path, fresh_paths)
@@ -921,24 +972,31 @@ class ReviewStore:
             content_present = (
                 marker_present
                 and _target_contains_exact_declaration(
-                    current, proposal.source, ws.registry))
+                    current, proposal.source, ws.registry,
+                    approved_source=(prior or {}).get("approved_source")))
             marker_valid = (
                 marker_present
                 and _approval_marker_valid(marker_lines, proposed_hash))
             if marker_present and not (content_present and marker_valid):
                 return failure("target_marker_mismatch")
             already_merged = marker_present and content_present and marker_valid
+            if draft and bool(prior) != already_merged:
+                return failure("target_marker_mismatch")
 
-            if expected_fingerprint and not already_merged:
+            if expected_digest and not already_merged:
                 try:
                     fresh_ws = Workspace.load(fresh_paths)
-                    actual_fingerprint = workspace_fingerprint(
-                        fresh_paths, workspace=fresh_ws)
+                    actual_fingerprint = (
+                        review_fingerprint(fresh_paths, proposal, into_path, workspace=fresh_ws, current=current)
+                        if expected_review_fingerprint else
+                        workspace_fingerprint(fresh_paths, workspace=fresh_ws)
+                    )
                 except Exception as exc:
                     return failure("workspace_reload_failed", error=str(exc))
-                if actual_fingerprint != expected_fingerprint:
-                    return failure("workspace_changed", expected_fingerprint=expected_fingerprint,
-                                   actual_fingerprint=actual_fingerprint)
+                if actual_fingerprint != expected_digest:
+                    return failure("workspace_changed", expected_fingerprint=expected_digest,
+                                   actual_fingerprint=actual_fingerprint,
+                                   hint="Review the current proposal and workspace before retrying.")
                 ws = fresh_ws
                 if expected_evidence_verification is not None:
                     fresh_declaration = _declaration_for_source(
@@ -964,12 +1022,44 @@ class ReviewStore:
             else:
                 # Re-validate against the *current* workspace: it may have
                 # changed since the proposal was staged.
-                result = (
-                    self.validate_for_target(ws, proposal.source, into_path)
-                    if target_context else
-                    self.validate(ws, proposal.source)
-                )
-                if not result.ok and not force:
+                try:
+                    ws, destination = _with_destination(
+                        ws, into_path, current, reloaded=bool(expected_digest))
+                except (ParseError, ValueError) as exc:
+                    return failure("workspace_reload_failed", error=str(exc))
+                if ws is None:
+                    return failure("workspace_changed")
+                if draft:
+                    from memdsl.draft_review import _approval_blockers
+
+                    blockers = _approval_blockers(
+                        self, ws, proposal.source,
+                        os.path.abspath(destination.file) if destination else into_path,
+                        current, draft)
+                    if blockers:
+                        return failure("draft_blocked", blockers=blockers,
+                                       hint="Recheck draft premises. " + ", ".join(blockers))
+                if proposed_item is not None and proposed_item.module:
+                    # A module statement covers the entire document, including
+                    # its older declarations. Never relocate them via append.
+                    if (len(parse_text(proposal.source).module_statements) > 1
+                            or (destination and (destination.module or _document_items(destination)))):
+                        return failure("target_module_conflict", hint=(
+                            "Choose a new file or submit a declaration without a module statement."))
+                if target_context:
+                    result = self.validate_for_target(ws, proposal.source, into_path)
+                elif destination and destination.module and proposed_item is not None:
+                    # Reuse document context for the new declaration without
+                    # changing the staged source, its marker or historical rows.
+                    doc = parse_text(proposal.source, file=PROPOSAL_FILE_MARKER)
+                    doc.module = doc.declarations[0].module = destination.module
+                    doc.module_statements = list(destination.module_statements)
+                    doc.uses[:0] = destination.uses
+                    doc.use_statements[:0] = destination.use_statements
+                    result = _validate_review_document(ws, doc, proposed_item.kind)
+                else:
+                    result = self.validate(ws, proposal.source)
+                if not result.ok and (draft or not force):
                     return failure("stale_or_invalid", errors=result.errors, warnings=result.warnings,
                                    hint="fix the workspace or re-propose; --force overrides")
                 declaration_id = result.declaration_id
@@ -978,6 +1068,14 @@ class ReviewStore:
 
             details = {"by": by, "into": into_path, "declaration": declaration_id, "forced": forced, **extra}
             if not already_merged:
+                if expected_review_fingerprint:
+                    details["review_fingerprint"] = expected_review_fingerprint
+                if proposed_hash and result.declaration is not None:
+                    details["approved_source"] = {
+                        "proposal_hash": proposed_hash,
+                        "content_hash": declaration_content_hash(result.declaration),
+                        "supersedes": result._resolved_supersedes,
+                    }
                 stamp = _now_iso()
                 _audit_entry("approve", proposal.id, stamp, details)
                 marker = f"# approved from proposal {proposal.id} content {proposed_hash} at {stamp}"
@@ -1125,7 +1223,11 @@ def _applied_target_matches(proposal: Proposal) -> Optional[bool]:
     if not markers:
         return None
     block = intent["marker"] + "\n" + proposal.source.rstrip("\n") + "\n"
-    return markers == [intent["marker"]] and "\n" + block in "\n" + content
+    if markers != [intent["marker"]] or "\n" + block not in "\n" + content:
+        return False
+    approved = intent["audit"].get("approved_source")
+    return not approved or _target_contains_exact_declaration(
+        content, proposal.source, None, approved_source=approved)
 
 
 def _write_proposal(proposal: Proposal) -> None:
@@ -1150,10 +1252,12 @@ def _proposal_text(proposal: Proposal) -> str:
 
 def _read_proposal(path: str) -> Optional[Proposal]:
     try:
-        text = open(path, "r", encoding="utf-8").read()
+        with open(path, "r", encoding="utf-8") as handle:
+            text = handle.read()
     except OSError:
         return None
-    lines = iter(text.splitlines())
+    # Unicode line separators inside quoted claims are literal DSL data.
+    lines = iter(text.split("\n"))
     meta = {}
     for line in lines:
         if line.strip() == HEADER_END:
@@ -1171,6 +1275,11 @@ def _read_proposal(path: str) -> Optional[Proposal]:
         _pending_approval=json.loads(meta["pending_approval"]) if "pending_approval" in meta else None,
         **{name: meta.get(name, "") for name in _PROPOSAL_DETAILS},
     )
+
+
+def _proposal_source(source: str) -> str:
+    """Match parse_file's universal newlines before validation and hashing."""
+    return str(source or "").replace("\r\n", "\n").replace("\r", "\n").strip() + "\n"
 
 
 def _new_id() -> str:
@@ -1215,6 +1324,26 @@ def _validation_workspace(ws: Workspace, *, replacing: str = "") -> Workspace:
     )
 
 
+def _with_destination(ws, into_path, current, *, reloaded):
+    """Include a destination omitted by file-list or in-memory callers.
+
+    A legacy workspace has no path-backed fingerprint. If its loaded target
+    has since changed, ask for a new snapshot instead of validating stale data.
+    """
+    target = os.path.normcase(into_path)
+    for doc in ws.documents:
+        if os.path.normcase(os.path.abspath(doc.file)) == target:
+            if not reloaded and parse_text(current, file=doc.file) != doc:
+                return None, None
+            return ws, doc
+    doc = None
+    if current:
+        ws = _validation_workspace(ws)
+        doc = parse_text(current, file=into_path)
+        ws.add_document(doc)
+    return ws, doc
+
+
 def _validate_review_document(ws, document, kind, *, replacing=""):
     merged = _validation_workspace(ws, replacing=replacing)
     merged.add_document(document)
@@ -1226,8 +1355,17 @@ def _validate_review_document(ws, document, kind, *, replacing=""):
             return os.path.abspath(diagnostic.file) == replacing
         return diagnostic.file == PROPOSAL_FILE_MARKER
 
-    diagnostics = (d for d in lint(merged) if same_file(d))
-    return _validation_result(item, diagnostics)
+    compiled = ensure_compiled(merged)
+    diagnostics = (d for d in lint(compiled) if same_file(d))
+    result = _validation_result(item, diagnostics)
+    # Persist the target identity at decision time. A later declaration can
+    # make a formerly unambiguous short name ambiguous, or vice versa.
+    if compiled.resolved_by_id.get(item.id) is item:
+        result._resolved_supersedes = sorted({
+            edge.target_id for edge in compiled.outgoing.get(item.id, ())
+            if edge.relation == "supersedes" and edge.status == "resolved" and edge.target_id
+        })
+    return result
 
 
 def _validation_result(item, diagnostics):
@@ -1256,7 +1394,7 @@ def _declaration_for_source(
     ws: Workspace, source: str,
 ) -> Optional[ReviewableSource]:
     try:
-        doc = parse_text(str(source or "").strip(), file=PROPOSAL_FILE_MARKER)
+        doc = parse_text(_proposal_source(source), file=PROPOSAL_FILE_MARKER)
     except ParseError:
         return None
     if len(_document_items(doc)) != 1:
@@ -1275,7 +1413,7 @@ def _declaration_for_source(
 
 def _approval_marker_lines(text: str, proposal_id: str) -> List[str]:
     prefix = f"# approved from proposal {proposal_id} "
-    return [line for line in text.splitlines() if line.startswith(prefix)]
+    return [line for line in text.split("\n") if line.startswith(prefix)]
 
 
 def _approval_marker_valid(lines: Sequence[str], content_hash: str) -> bool:
@@ -1293,9 +1431,11 @@ def _approval_marker_valid(lines: Sequence[str], content_hash: str) -> bool:
 
 
 def _target_contains_exact_declaration(
-    target_text: str, proposal_source: str, registry,
+    target_text: str, proposal_source: str, registry, *, approved_source=None,
 ) -> bool:
-    probe = Workspace(
+    # A retry after the source write may arrive through reject(), which
+    # has no registry. Normalized hashes use only the literal source fields.
+    probe = Workspace(explicit_edges_enabled=True) if registry is None else Workspace(
         registry=registry,
         schema_version=registry.workspace_schema_version,
         linking_visibility=registry.linking_visibility,
@@ -1306,13 +1446,20 @@ def _target_contains_exact_declaration(
     if proposal is None:
         return False
     expected = declaration_content_hash(proposal)
+    if approved_source:
+        # Never infer an original module from the current file on recovery.
+        # Older decisions must still match the original proposal hash exactly.
+        merged = approved_source.get("content_hash")
+        if approved_source.get("proposal_hash", merged) != expected:
+            return False
+        expected = merged
     try:
         document = parse_text(target_text, file="<approval-target>")
     except ParseError:
         return False
     probe.add_document(document)
     return any(
-        declaration_content_hash(declaration) == expected
+        declaration.id == proposal.id and declaration_content_hash(declaration) == expected
         for declaration in probe.reviewable_sources())
 
 
@@ -1511,6 +1658,12 @@ def _validate_audit_entry(entry: object) -> None:
             raise ValueError(
                 f"{action} audit field {field_name!r} must be a non-empty string")
 
+    if action == "propose" and entry["proposal_id"].startswith(_DRAFT_PREFIX):
+        binding = entry.get("draft_binding")
+        if not isinstance(binding, dict) or set(binding) != _DRAFT_FIELDS:
+            raise ValueError("propose audit requires a complete draft binding")
+        for key in binding:
+            _require_sha256(binding[key], action, f"draft_binding.{key}")
     if action in {"route", "no_op", "route_fallback"}:
         for field_name in ("policy_hash", "content_hash", "assessment_hash"):
             _require_sha256(entry[field_name], action, field_name)
@@ -1566,8 +1719,20 @@ def _validate_audit_entry(entry: object) -> None:
             _require_string_list(
                 entry["eligible_reason_codes"], action,
                 "eligible_reason_codes", allow_empty=True)
-    if action == "approve" and not isinstance(entry["forced"], bool):
-        raise ValueError("approve audit forced must be a boolean")
+    if action == "approve":
+        if not isinstance(entry["forced"], bool):
+            raise ValueError("approve audit forced must be a boolean")
+        if "review_fingerprint" in entry:
+            _require_sha256(entry["review_fingerprint"], action, "review_fingerprint")
+        if "approved_source" in entry:
+            approved = entry["approved_source"]
+            if not isinstance(approved, dict):
+                raise ValueError("approve audit approved_source must be an object")
+            _require_sha256(approved.get("content_hash"), action, "approved_source.content_hash")
+            if "proposal_hash" in approved:
+                _require_sha256(approved["proposal_hash"], action, "approved_source.proposal_hash")
+            _require_string_list(approved.get("supersedes"), action, "approved_source.supersedes",
+                                 allow_empty=True)
     if action == "digest" and not isinstance(entry["counts"], dict):
         raise ValueError("digest audit counts must be an object")
 
@@ -1780,6 +1945,58 @@ def _validated_reason_codes(value: Sequence[str]) -> List[str]:
         if raw not in result:
             result.append(raw)
     return result
+
+
+def _draft_paths_hash(paths):
+    """Bind the local source roots separately from portable content digests."""
+    return _digest_json([(os.path.normcase(p), os.path.normcase(os.path.realpath(p)))
+                         for p in paths])
+
+
+def _draft_destination(target, paths, staging):
+    """A draft must land in a loaded source, never a detached or staging file."""
+    real = os.path.realpath(target)
+    if (not target.endswith(".mem") or os.path.islink(target)
+            or _contained(real, os.path.realpath(staging))):
+        return False
+    for path in paths:
+        if not os.path.isdir(path):
+            if os.path.normcase(path) == os.path.normcase(target):
+                return True
+            continue
+        if not _contained(target, path):
+            continue
+        relative = os.path.relpath(target, path)
+        if ".memdsl" in relative.lower().split(os.sep):
+            continue
+        # os.walk does not follow directory symlinks.
+        expected = os.path.join(os.path.realpath(path), relative)
+        if os.path.normcase(real) == os.path.normcase(expected):
+            return True
+    return False
+
+
+def review_fingerprint(
+    workspace_paths: Sequence[str], proposal: Proposal, into: str, *,
+    workspace: Optional[Workspace] = None, current: Optional[str] = None,
+) -> str:
+    """Bind a manual review to the observed source, proposal and destination.
+
+    An explicit destination need not be among the input files. Include it even
+    for a single-file workspace. Only the digest is persisted in the audit.
+    """
+    paths = _normalized_workspace_paths(workspace_paths)
+    if workspace is None:
+        # Collect schema inputs without parsing memory twice before approval.
+        workspace = Workspace(registry=registry_for_paths(paths))
+    return _digest_json({
+        "workspace": workspace_fingerprint(paths, workspace=workspace),
+        "proposal_id": proposal.id,
+        "source": proposal.source,
+        "into": os.path.normcase(os.path.abspath(into)),
+        "destination": os.path.normcase(os.path.realpath(into)),
+        "current": _read_text(into) if current is None else current,
+    })
 
 
 def workspace_fingerprint(

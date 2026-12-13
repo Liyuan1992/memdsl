@@ -7,8 +7,10 @@ querying and compliance.
 
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import os
+import re
 from functools import partial as _partial
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -48,6 +50,69 @@ ENFORCEMENT_MODES = frozenset({"report", "quarantine", "strict"})
 
 class SchemaError(ValueError):
     """Raised when a workspace manifest or memory type schema is invalid."""
+
+
+_DECLARATION_STATUSES = frozenset({"active", "candidate", "superseded", "retracted", "archived"})
+_LIFECYCLE_FIELDS = frozenset({"status", "as_of", "valid_until", "note"})
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _parse_date(value) -> Optional[_dt.date]:
+    if isinstance(value, str) and _DATE_RE.fullmatch(value.strip()):
+        try:
+            return _dt.date.fromisoformat(value.strip())
+        except ValueError:
+            pass
+    return None
+
+
+def _lifecycle_issues(fields, statuses=_DECLARATION_STATUSES, *, defaults=None):
+    """Check both spellings before the nested block can shadow invalid input."""
+    if "lifecycle.status" in fields or "lifecycle.valid_until" in fields or "lifecycle.as_of" in fields:
+        yield "invalid_lifecycle", "use a lifecycle block or top-level fields, not dotted keys"
+    block = fields.get("lifecycle", {})
+    if not isinstance(block, dict):
+        yield "invalid_lifecycle", "lifecycle must be a nested block"
+        block = {}
+    if not _LIFECYCLE_FIELDS.issuperset(block):
+        for name in sorted(set(block) - _LIFECYCLE_FIELDS):
+            yield "unknown_lifecycle_field", f"unknown lifecycle field '{name}'"
+    status = block.get("status", fields.get("status", "active"))
+    if not isinstance(status, str) or status not in statuses:
+        yield "invalid_lifecycle_status", f"status must be one of {', '.join(sorted(statuses))}"
+    if "status" in block and "status" in fields and block["status"] != fields["status"]:
+        yield "conflicting_lifecycle_field", "top-level and nested status disagree"
+    dates = {}
+    for key in ("as_of", "valid_until"):
+        if key not in fields and key not in block:
+            if defaults:
+                fallback = defaults.get("lifecycle", {}).get(key, defaults.get(key))
+                if fallback is not None:
+                    dates[key] = _parse_date(fallback)
+            continue
+        date = _parse_date(block.get(key, fields.get(key)))
+        if date is None:
+            yield "invalid_lifecycle_date", f"{key} must be an ISO date (YYYY-MM-DD)"
+        elif key in fields and key in block and date != _parse_date(fields[key]):
+            yield "conflicting_lifecycle_field", f"top-level and nested {key} disagree"
+        else:
+            dates[key] = date
+    if len(dates) == 2 and dates["as_of"] > dates["valid_until"]:
+        yield "invalid_lifecycle_date", "valid_until precedes as_of"
+
+
+def _structured_issues(fields, defaults=None):
+    yield from _lifecycle_issues(fields, defaults=defaults)
+    if "evidence.source" in fields or "evidence.quote" in fields:
+        yield "invalid_evidence", "use a nested evidence block"
+    if "evidence" in fields:
+        evidence = fields["evidence"]
+        if not isinstance(evidence, dict):
+            yield "invalid_evidence", "evidence must be a nested block"
+        else:
+            for key in ("source", "quote"):
+                if not _schema_text(evidence.get(key)):
+                    yield "invalid_evidence", f"evidence requires non-empty '{key}' text"
 
 
 def _schema_text(value):
@@ -114,6 +179,8 @@ class TypeDescriptor:
     def __post_init__(self) -> None:
         if not str(self.name or "").strip():
             raise SchemaError("memory type name cannot be empty")
+        for code, message in _structured_issues(self.defaults):
+            raise SchemaError(f"type {self.name!r} defaults: {code}: {message}")
         if not isinstance(self.runtime_role, str):
             raise SchemaError(f"type {self.name!r} runtime_role must be a string")
         if any(not isinstance(key, str) or not isinstance(value, str)

@@ -12,6 +12,7 @@ from memdsl.parser import (
     EDGE_EVENT_KINDS,
     EXPLICIT_EDGE_KINDS,
     Document,
+    _SyntaxCache,
     parse_file,
 )
 from memdsl.schema import (
@@ -19,6 +20,8 @@ from memdsl.schema import (
     WORKSPACE_SCHEMA_VERSION,
     TypeDescriptor,
     TypeRegistry,
+    _lifecycle_issues,
+    _structured_issues,
     registry_for_paths,
 )
 
@@ -30,7 +33,7 @@ RELATION_FIELDS = {
 }
 
 ACTIVE_STATUSES = {"active"}
-EXCLUDED_STATUSES = {"superseded", "retracted", "archived"}
+EXCLUDED_STATUSES = {"superseded", "retracted", "archived", "invalid"}
 EDGE_INACTIVE_STATUSES = {
     "candidate", "disputed", "quarantined", "retracted", "superseded",
 }
@@ -79,12 +82,33 @@ class Declaration:
             return self.type_descriptor.defaults[name]
         return default
 
+    def _lifecycle_field(self, key, fallback=None):
+        lifecycle = self.fields.get("lifecycle")
+        if isinstance(lifecycle, dict) and key in lifecycle:
+            return lifecycle[key]
+        if key in self.fields:
+            return self.fields[key]
+        defaults = self.type_descriptor.defaults if self.type_descriptor else {}
+        return defaults.get("lifecycle", {}).get(key, defaults.get(key, fallback))
+
+    def _structured_issues(self):
+        return _structured_issues(self.fields, self.type_descriptor.defaults if self.type_descriptor else None)
+
     @property
     def status(self) -> str:
-        lifecycle = self.fields.get("lifecycle")
-        if isinstance(lifecycle, dict) and "status" in lifecycle:
-            return str(lifecycle["status"])
-        return str(self.field("status", "active"))
+        # Compilers, aliases and legacy checks consume status before lint runs.
+        # Never let a malformed envelope inherit active authority. Keep the
+        # unmodified source fields available to diagnostics and repair tools.
+        if next(self._structured_issues(), None) is not None:
+            return "invalid"
+        return self._lifecycle_field("status", "active")
+
+    @property
+    def _potentially_active(self) -> bool:
+        """An ambiguous status can require review, never execution."""
+        status = self._lifecycle_field("status", "active")
+        inactive = ("candidate", "superseded", "archived", "retracted")
+        return status not in inactive or self.fields.get("status", status) not in inactive
 
     @property
     def force(self) -> Optional[str]:
@@ -109,11 +133,11 @@ class Declaration:
     def lifecycle(self) -> dict:
         nested = self.fields.get("lifecycle")
         result = dict(nested) if isinstance(nested, dict) else {}
-        for key in ("status", "as_of", "valid_until"):
-            if key not in result and self.field(key) is not None:
-                result[key] = self.field(key)
-        if "status" not in result:
-            result["status"] = "active"
+        for key in ("as_of", "valid_until"):
+            value = self._lifecycle_field(key)
+            if value is not None:
+                result[key] = value
+        result["status"] = self.status
         return result
 
     @property
@@ -170,8 +194,9 @@ class Declaration:
 
     def searchable_text(self) -> str:
         parts = [self.name.replace(".", " "), self.claim_text]
-        if self.subject:
-            parts.append(self.subject.replace(".", " "))
+        subject = self.subject
+        if subject:
+            parts.append(subject.replace(".", " "))
         for key in ("aliases", "tags", "facets", "exceptions", "canonical_name", "about"):
             v = self.fields.get(key)
             if isinstance(v, list):
@@ -354,10 +379,13 @@ def _edge_envelope_issues(item, allowed, prefix, label, evidence_description, *,
     else:
         for key in ("source", "quote"):
             text = evidence.get(key)
-            if not isinstance(text, str) or not (text if authority else str(text)):
+            if not isinstance(text, str) or not text.strip():
                 yield f"invalid_{prefix}_evidence", f"{label} evidence requires non-empty '{key}'"
     if not isinstance(item.fields.get("lifecycle"), dict):
         yield f"invalid_{prefix}_lifecycle", f"{label} requires a lifecycle block"
+    else:
+        for _, message in _lifecycle_issues(item.fields, _EDGE_STATUSES):
+            yield f"invalid_{prefix}_lifecycle", f"{label} {message}"
 
 
 def _edge_issues(edge, *, authority=False):
@@ -369,8 +397,6 @@ def _edge_issues(edge, *, authority=False):
             yield f"missing_edge_{key}", f"{label} requires field '{key}'"
         elif key != "relation" and ":" not in value:
             yield f"edge_{key}_requires_full_id", f"{label} {key} must be an exact full declaration id (type:name)"
-    if edge.status not in _EDGE_STATUSES:
-        yield "invalid_edge_lifecycle", f"{label} lifecycle status must be one of {', '.join(sorted(_EDGE_STATUSES))}"
     access = edge.fields.get("access_policy", edge.fields.get("access"))
     if access is None or (authority and access == {}):
         return
@@ -432,6 +458,21 @@ class Workspace:
         registry: Optional[TypeRegistry] = None,
     ) -> "Workspace":
         """Load one or more `.mem` files or directories (recursive)."""
+        return cls._load_sources(paths, registry, parse_file)
+
+    _source_loader = load
+
+    @classmethod
+    def _reload_sources(cls, paths, previous):
+        # Hosts replacing load() keep their original one-argument contract.
+        load = cls.load
+        if load != cls._source_loader:
+            return load(paths), {}
+        syntax = _SyntaxCache(previous)
+        return cls._load_sources(paths, None, syntax.read), syntax.entries
+
+    @classmethod
+    def _load_sources(cls, paths, registry, read):
         # Path argument order and filesystem traversal order are not semantic.
         # Normalize both so every path-backed compile sees the same source
         # occurrence order on Windows, POSIX, and reversed caller input.
@@ -457,9 +498,9 @@ class Workspace:
                     dirs[:] = sorted(dirs)
                     for name in sorted(names):
                         if name.endswith(".mem"):
-                            ws.add_document(parse_file(os.path.join(root, name)))
+                            ws.add_document(read(os.path.join(root, name)))
             else:
-                ws.add_document(parse_file(path))
+                ws.add_document(read(path))
         return ws
 
     def add_document(self, doc: Document) -> None:

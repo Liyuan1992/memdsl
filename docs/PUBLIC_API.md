@@ -443,6 +443,95 @@ from memdsl import (
 
 ## Read path
 
+### Workspace audit and retrieval evaluation
+
+The following calls are available on the development branch. Run the example
+from the source tree with the package installed.
+
+```python
+from memdsl import Workspace, audit_workspace, declaration_impact, evaluate_retrieval
+
+demo = Workspace.load(["examples/retrieval"])
+summary = audit_workspace(demo, scope="gallery")
+impact = declaration_impact(demo, "fact:dock_old")
+results = evaluate_retrieval(demo, "examples/retrieval/cases.jsonl")
+assert results["ok"]
+```
+
+* `memdsl audit PATH [--scope NAME] --json` counts readable source records,
+  source statuses and effective lanes separately. Coverage counts authoritative
+  records only. The optional source-reference count checks for a nonempty
+  `evidence.source_ref` or `evidence.source_refs`. It cannot verify provenance.
+  A missing subject or date can be intentional. Links count visible resolved
+  references from current declarations, including references into history.
+  Live conflicts count distinct pairs. Explicit experimental Edges have a
+  separate count and never change authority. A read blocked by the compiler
+  returns only the failure header. An empty report does not prove absence.
+* `memdsl explain PATH ID --impact` and `memory_explain(id=ID, impact=True)`
+  return the source status, effective lane, readable current successors,
+  direct active conflicts, inactive premises and transitive current dependents.
+  Depth is the shortest number of `depends_on` steps. A review suggestion
+  leaves every stored reference untouched. Check `truncated` and retry with
+  a higher byte budget for long chains. Hidden intermediates stop traversal.
+* `memdsl eval retrieval PATH --cases CASES.jsonl [--json]` resolves one view
+  for the whole suite. Each line has a unique `id`, a `query`, optional
+  `scope`, `types`, `subject`, `limit`, and a nonempty `expect` object.
+  Allowed expectations are a `status`, required ids by lane (`must`, `should`,
+  `context`, `provisional`), and `forbid` across those four lanes. Unlabelled
+  hits are ungraded. The CLI exits with 0 for pass, 1 for failed assertions
+  and 2 for malformed input. This checks retrieval before MCP byte fitting.
+
+```json
+{"id":"gallery","query":"shipment","scope":"gallery","limit":1,"expect":{"context":["fact:frames"],"must":["boundary:privacy"],"forbid":["fact:archives"]}}
+```
+
+Use `scope` with `build_evidence_pack`, `build_resolved_evidence_pack`,
+`build_memory_catalog`, or the MCP query, catalog and list tools. CLI query
+and catalog accept `--scope`. Omission keeps the broad search. Blank strings
+and surrounding whitespace are errors. Ordinary query hits, including
+provisional leads, are selected within the literal scope **before** ranking.
+Applicable global and local hard rules have their own lane. Readable linked
+dependencies and review hints can cross scope boundaries. View totals describe
+the entire readable workspace. Scope selects a task and grants no access.
+Always check applicable constraints separately before acting.
+
+On an exact-scope miss, two or more distinct query terms in an earlier
+claim can locate its current revision. This requires a readable, unexpired
+linear chain of active source records sharing the type, subject and scope.
+Only a unique current assertion or guidance item can be returned through
+this route, and it must pass the caller's filters. The trace records
+`via_revision` with that current id. No old statement is returned, and no
+constraint is derived from historical wording. A zero query limit leaves
+the scoped MUST lane available and disables this fallback.
+
+The lexical executor cannot infer arbitrary paraphrases. If a result only
+shares a topic word, a host can retry with alternative object and action
+terms while keeping the same scope. Judge the returned evidence against
+the original question. Track first-pass hits and host retries separately.
+
+The list cursor is bound to source, view and filters. Follow `next_cursor`
+until empty. Restart after a source change. Budgets apply to compact UTF-8
+JSON (1,024 to 1,048,576 bytes). If even a single complete item cannot fit,
+increase the budget. A shortened compliance result retains a known block.
+If the explanation cannot fit for any other verdict, callers must obtain a
+complete evaluation before proceeding. In v1 CLI mode, explicitly requesting
+a byte limit also bounds plain text. Without it the original text is retained.
+
+Opted-in strict and quarantine workspaces now use the resolved view even
+through Python's ordinary query and compliance entry points. Use Catalog in
+these modes. The v1 map is unavailable. Expiration never resurrects a retired
+predecessor. An applicable hard rule left without an effective successor or
+with an unusable premise requires review unless a definite violation blocks.
+Report mode retains its original date handling. Choose an enforced workspace
+for time-sensitive decisions and trusted-principal access control.
+
+The file-backed MCP service may reuse parsed syntax for unchanged files
+within the same service instance (up to 1,024 files and 16 MiB of UTF-8
+source). Object memory can exceed the source byte count. Every source change
+still rebuilds the complete semantic indexes and invalidates old views.
+
+### Report-mode query
+
 ```python
 workspace = Workspace.load(["memory"])
 diagnostics = lint(workspace)
@@ -454,7 +543,7 @@ active_context = payload["context"]
 candidate_hits = payload["provisional"]
 ```
 
-The schema id remains `memdsl.evidence_pack.v1`. The `provisional` field
+The report-mode schema id remains `memdsl.evidence_pack.v1`. The `provisional` field
 introduced in 0.6 remains additive. Only active declarations enter `must`, `should`,
 `context`, and `missing`; scored non-active searchable hits enter
 `provisional` with `score`, `matched_terms`, `status`,
@@ -469,12 +558,26 @@ exclude the resolved target. Active `supersedes`/`revision_of` cycle edges do
 not apply exclusion authority; cycle participants remain visible and lint
 reports `revision_cycle`. A report-mode fork never selects one successor.
 
+Malformed lifecycle or evidence fields produce `Declaration.status == "invalid"`.
+Inspect `lint(workspace)` for the cause. Report mode excludes these records.
+Enforced views quarantine readable ones.
+
+Both pack versions may include `review_hints`. Each entry contains a
+`code`, an `id` and `related_ids`. Inspect `conflict_outside_selection`,
+`supersedes_fork` and `inactive_dependency` before relying on a hit. The
+`conflicts` list still requires two selected endpoints.
+
 Serialized packs also expose `search_trace` so a miss carries enough
 information to retry instead of looking like absence. Version 0.8 additively adds
 the report-only `view_id`/`source_fingerprint`, `indexes_used`, exact lexical
 candidate-pool counts, permission-safe `quarantined_matches`, bounded
 `vocabulary_suggestions`, deterministic `retry_queries`, and `truncated`.
 The legacy trace fields and EvidencePack authority layers are unchanged.
+
+MCP `memory_query` enforces `max_bytes` on v1 and v2. For `completeness="partial"`,
+inspect the structured pack. Evidence, `rendered_text`, vocabulary or some
+hits may be absent. A `budget_limited` response has no pack. Increase the
+byte limit or narrow the query. Low-level Python packs have no byte limit.
 
 Vocabulary suggestions are lexical hints only. They use active symbols and
 unrestricted vocabulary, never write aliases, never route through candidate
@@ -589,10 +692,16 @@ outer status/completeness/budget envelope. `build_resolved_check()` returns
 quarantined, or hidden by a workspace-blocking compiler error; it never turns
 an incomplete authority set into `allow`.
 
+If MCP `memory_check` reports `coverage="no_constraints_evaluated"`, the
+`allow` verdict carries no authorization. Verify `subject` and `scope` and
+repeat the check.
+
 `ENFORCEMENT_TABLE` freezes diagnostic scope independently from severity.
-Duplicate full identity is workspace-blocking. Revision cycles quarantine the
-explicit family. A fork quarantines successors in `quarantine` mode and the
-target plus successors in `strict` mode. Use/multiple-module failures
+Duplicate full identity is workspace-blocking. Only active revision cycles
+quarantine their members. An unresolved fork quarantines direct successors
+in `quarantine` mode and the target plus direct successors in `strict` mode.
+After a valid join, `view.diagnostics` reports `resolved_supersedes_fork`
+while `lint(workspace)` retains the original warning. Use/multiple-module failures
 quarantine the source file. Relation, subject, dialect, type, guard, access,
 and date errors are declaration-local where possible. Ordinary health
 warnings remain report-only.
@@ -766,6 +875,20 @@ result = store.submit(
 The paths form is preferred because automatic approval must be able to reload
 current source and schema state.
 
+For manual review, bind the displayed proposal to its workspace and destination.
+
+```python
+from memdsl.review import review_fingerprint
+
+reviewed_digest = review_fingerprint(paths, proposal, into)
+```
+
+After approval, pass `workspace_paths=paths` and
+`expected_review_fingerprint=reviewed_digest` to `store.approve()` with the same
+`into`. On `workspace_changed`, show the updated inputs for a new decision.
+Combining this digest with the automatic approval argument
+`expected_fingerprint` raises `ValueError`.
+
 ## In-process MCP host attestation and read principal
 
 `MemdslMCPService` exposes two write-attestation callbacks plus host-owned
@@ -914,6 +1037,16 @@ post_review = record_post_review(
 the append-only JSONL ledger is damaged. Reporting functions replay stored
 route snapshots and do not use the current `TypeRegistry` to reinterpret
 historical decisions.
+
+For current verification, call `review_digest(entries, view=resolve_view(workspace))`
+with a freshly loaded workspace. `revision_view_id` identifies the view.
+For each flag, `revision_approved` records whether an approved successor
+targets it. An unresolved legacy bare name can leave this value unknown.
+`revision_resolved` requires matching source hashes and an approved
+`supersedes` chain ending in one authoritative declaration.
+`effective_superseding_proposal_ids` lists the verified direct corrections.
+Audit-only replay returns `None` for `revision_resolved` and keeps the flag
+in `revision_needed`. The CLI digest attempts verification when flags exist.
 
 A post-review `flag` records a human quality result but does not edit source.
 Correction requires a new schema-valid declaration proposal whose

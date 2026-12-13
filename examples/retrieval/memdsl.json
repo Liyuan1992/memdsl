@@ -1,0 +1,6 @@
+{
+  "schema_version": "memdsl.workspace.v2",
+  "schemas": [],
+  "linking": {"visibility": "report"},
+  "enforcement": {"mode": "strict"}
+}

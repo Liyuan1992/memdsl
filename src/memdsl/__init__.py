@@ -104,9 +104,15 @@ from memdsl.view import (
     resolve_view,
 )
 
+from memdsl.audit import audit_workspace, declaration_impact
+from memdsl.retrieval_eval import evaluate_retrieval
+
 __version__ = "0.9.2"
 
 __all__ = [
+    "audit_workspace",
+    "declaration_impact",
+    "evaluate_retrieval",
     "parse_file",
     "parse_text",
     "ParseError",

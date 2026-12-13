@@ -16,13 +16,13 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import Dict, List, Optional, Sequence
 
-from memdsl.authority import current_declarations
-from memdsl.compiler import WorkspaceInput, ensure_compiled
+from memdsl.compiler import WorkspaceInput
 from memdsl.lexical import query_terms
 from memdsl.model import _declaration_fields, Declaration
-from memdsl.view import ResolvedView, _readable, resolve_view
+from memdsl.view import ResolvedView, _readable, _validate_scope, resolve_view
 
 
 VERDICTS = ("allow", "block", "needs_review")
@@ -168,12 +168,9 @@ def applicable_constraints(
     with the memory itself.  A declaration superseded by another
     declaration is excluded even when its status field was not updated yet.
     """
-    if isinstance(ws, ResolvedView):
-        declarations = ws.authoritative
-    else:
-        declarations = current_declarations(ensure_compiled(ws))
+    view = ws if isinstance(ws, ResolvedView) else resolve_view(ws)
     return applicable_constraints_from(
-        declarations,
+        view.authoritative,
         task,
         candidate,
         subject=subject,
@@ -182,19 +179,24 @@ def applicable_constraints(
 
 
 def applicable_constraints_from(
-    declarations: Sequence[Declaration],
+    declarations: Iterable[Declaration],
     task: str,
     candidate: str = "",
     *,
     subject: Optional[str] = None,
     scope: Optional[str] = None,
+    include_invalid: bool = False,
 ) -> List[Declaration]:
     """Evaluate applicability over an already authorized/classified sequence."""
+    _validate_scope(scope)
     query = "\n".join(part for part in (task, candidate) if part).strip()
     query_terms = _terms(query)
     selected: Dict[str, Declaration] = {}
     for decl in declarations:
-        if decl.runtime_role != "constraint" or decl.status != "active":
+        if decl.runtime_role != "constraint":
+            continue
+        status = decl.status
+        if status != "active" and not (include_invalid and status == "invalid" and decl._potentially_active):
             continue
         guard = decl.fields.get("guard")
         if (decl.scope == "global"
@@ -232,9 +234,23 @@ def check_compliance(
 ) -> CompliancePack:
     """Build a fail-safe CompliancePack for a proposed action or draft."""
     pack = _compliance_request(task, candidate, subject, scope, exceptions)
+    view = ws if isinstance(ws, ResolvedView) else resolve_view(ws)
     pack.applicable_must = applicable_constraints(
-        ws, pack.task, pack.candidate, subject=subject, scope=scope)
-    return _evaluate_constraints(pack)
+        view, pack.task, pack.candidate, subject=subject, scope=scope)
+    if view.enforcement_active:
+        # Never publish the identity or number of inaccessible obligations.
+        # A definite violation of another rule still takes priority.
+        unavailable = chain(view.unauthorized, view.quarantined, view._expiry_gaps())
+        if view.blocked or applicable_constraints_from(
+                unavailable, pack.task, pack.candidate, subject=subject, scope=scope, include_invalid=True):
+            pack.unknowns.append({"reason": "An applicable constraint could not be evaluated."})
+    elif view.compiled:
+        # Report/legacy reads have no quarantine envelope.
+        invalid = view.compiled.by_status.get("invalid", ())
+        if invalid and applicable_constraints_from(
+                invalid, pack.task, pack.candidate, subject=subject, scope=scope, include_invalid=True):
+            pack.unknowns.append({"reason": "An applicable constraint has invalid lifecycle or evidence."})
+    return _evaluate_constraints(pack, view)
 
 
 def execute_confirmed_constraints(
@@ -306,18 +322,20 @@ def execute_confirmed_constraints(
     pack.applicable_must = [selected[key] for key in sorted(selected)]
     if incomplete:
         pack.unknowns.append({"reason": "A mandatory constraint could not be evaluated."})
-    return _evaluate_constraints(pack)
+    return _evaluate_constraints(pack, view)
 
 
 def _unavailable_global(view: ResolvedView) -> bool:
     def mandatory(item: Declaration) -> bool:
-        return (item.scope == "global" and item.status == "active"
+        return (item.scope == "global" and item._potentially_active
                 and item.runtime_role == "constraint")
 
+    if view.compiled and any(mandatory(item) for item in view.compiled.by_status.get("invalid", ())):
+        return True
     if any(mandatory(item) for lane in (view.unauthorized, view.quarantined) for item in lane):
         return True
     if view.enforcement_active:
-        return False
+        return any(mandatory(item) for item in view._expiry_gaps())
 
     # Report authority uses all source revisions, regardless of their readers.
     # An active global can be absent solely because of an unreadable revision.
@@ -332,6 +350,7 @@ def _unavailable_global(view: ResolvedView) -> bool:
 
 
 def _compliance_request(task, candidate, subject, scope, exceptions) -> CompliancePack:
+    _validate_scope(scope)
     return CompliancePack(
         task=str(task or "").strip(),
         candidate=str(candidate or "").strip(),
@@ -343,12 +362,12 @@ def _compliance_request(task, candidate, subject, scope, exceptions) -> Complian
     )
 
 
-def _evaluate_constraints(pack: CompliancePack) -> CompliancePack:
+def _evaluate_constraints(pack: CompliancePack, view: ResolvedView) -> CompliancePack:
     exceptions = set(pack.asserted_exceptions)
     combined = "\n".join(part for part in (pack.task, pack.candidate) if part)
     for decl in pack.applicable_must:
         ref = _ref(decl)
-        status = _evaluate_guard(pack, decl, ref, exceptions, combined)
+        status = _evaluate_guard(pack, decl, ref, exceptions, combined, view)
         pack.evaluated.append({**ref, "status": status})
 
     if pack.violations:
@@ -360,7 +379,7 @@ def _evaluate_constraints(pack: CompliancePack) -> CompliancePack:
     return pack
 
 
-def _evaluate_guard(pack, decl, ref, supplied_exceptions, combined) -> str:
+def _evaluate_guard(pack, decl, ref, supplied_exceptions, combined, view) -> str:
     applied = sorted(set(_values(decl.fields.get("exceptions"))) & supplied_exceptions)
     guard = decl.fields.get("guard")
     if isinstance(guard, dict):
@@ -368,13 +387,23 @@ def _evaluate_guard(pack, decl, ref, supplied_exceptions, combined) -> str:
         if when and not _contains(combined, when):
             return "not_triggered"
 
-    if applied:
-        pack.exceptions_applied.append({**ref, "exceptions": applied, "rule": decl.claim_text})
-        return "exception_applied"
-
     def needs_review(reason):
         pack.unknowns.append({**ref, "reason": reason, "rule": decl.claim_text})
         return "needs_review"
+
+    def clearance():
+        # An explicit violation still blocks; a waiver or a positive result
+        # requires current, verifiable premises.
+        inactive, incomplete = view._dependency_review(decl.id)
+        if inactive or incomplete:
+            return needs_review("A required premise could not be verified.")
+        if applied:
+            pack.exceptions_applied.append({**ref, "exceptions": applied, "rule": decl.claim_text})
+            return "exception_applied"
+        return "passed"
+
+    if applied:
+        return clearance()
 
     if not isinstance(guard, dict):
         return needs_review("constraint has no executable guard")
@@ -407,7 +436,7 @@ def _evaluate_guard(pack, decl, ref, supplied_exceptions, combined) -> str:
     if not actionable:
         return needs_review("guard has no deny or require condition")
     if not reasons:
-        return "passed"
+        return clearance()
 
     finding = {
         **ref,

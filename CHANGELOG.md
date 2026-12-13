@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- Add scoped Catalog, query and list reads, workspace audit, downstream
+  impact inspection and an offline retrieval suite. Bind list continuations
+  to their filters and source. Bound legacy MCP list, check and explain.
+- Respect opted-in enforcement in ordinary Python reads and checks. Preserve
+  a known block even when other obligations are unavailable. Flag expired
+  revision chains and transitive dependencies for review.
+- Reuse parsed syntax for unchanged files in each service while verifying
+  source contents and rebuilding links, types and visibility on every change.
+
+- Reject malformed lifecycle and evidence fields and conflicting repeated
+  values. Keep inactive revision cycles from quarantining active declarations.
+  Recognize converged revisions while retaining historical lint diagnostics.
+- Bound legacy MCP queries by `max_bytes`. Surface conflicts outside the
+  selection, competing revisions and inactive dependencies. Warn when an
+  MCP check evaluates no constraints.
+- Bind manual approvals to the reviewed proposal, workspace and destination
+  with `review show` and `review approve --expected-fingerprint`. Separate
+  approved corrections from verified current corrections in the review digest.
 - Add host-confirmed activity selection and replay for compliance checks.
   Hosts can inspect candidates and resolve ambiguous tasks before applying
   deterministic rules. Existing lexical checks remain available.

@@ -1194,7 +1194,10 @@ def select_applicability(workspace, task: str, *, catalog=None,
     mapped = {ref for card in cards.values() for ref in card.rules}
     unavailable = {id(d) for d in view.unauthorized}
     for d in view.compiled.declarations:
-        if d.runtime_role != "constraint" or d.status != "active":
+        if d.runtime_role != "constraint" or not d._potentially_active:
+            continue
+        if d.status == "invalid":
+            problems.add("unavailable_reference")
             continue
         lane = view.lane_for(d)
         if lane == "excluded" and id(d) not in unavailable:

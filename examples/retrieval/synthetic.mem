@@ -1,0 +1,85 @@
+# Fictional records for offline retrieval checks. No live projects or people.
+module synthetic.retrieval
+
+entity Beacon {
+  canonical_name: "Beacon"
+  aliases: ["wind farm"]
+  lifecycle { status: active }
+}
+
+entity Mosaic {
+  canonical_name: "Mosaic"
+  aliases: ["art"]
+  lifecycle { status: active }
+}
+
+boundary privacy {
+  rule: "Never print gate codes."
+  scope: global
+  force: hard
+  exceptions: [authorized_inspection]
+  evidence { source: demo quote: "Keep gate codes private." }
+}
+
+boundary wrapping {
+  rule: "Inspect protective covers before shipment."
+  scope: gallery
+  force: hard
+  exceptions: [sealed_crate]
+  evidence { source: demo quote: "Inspect covers." }
+}
+
+fact archives {
+  claim: "The shipment is due on Monday."
+  scope: archive
+  evidence { source: demo quote: "Archive shipment." }
+}
+
+fact frames {
+  subject: Mosaic
+  claim: "The shipment is due on Friday."
+  scope: gallery
+  evidence { source: demo quote: "Gallery shipment." }
+}
+
+preference colors {
+  subject: Mosaic
+  claim: "展览海报优先使用暖色调。"
+  scope: gallery
+  force: strong
+  evidence { source: demo quote: "暖色海报。" }
+}
+
+fact lighthouse {
+  subject: Beacon
+  claim: "Sensors use a teal indicator."
+  scope: energy
+  evidence { source: demo quote: "Teal indicator." }
+}
+
+fact dock_old {
+  claim: "货船在东岸码头停靠。"
+  scope: harbor
+  evidence { source: demo quote: "旧方案。" }
+}
+
+fact dock_new {
+  claim: "货船在西岸码头停靠。"
+  scope: harbor
+  supersedes: dock_old
+  evidence { source: demo quote: "改至西岸。" }
+}
+
+fact ferry_trial {
+  claim: "夜航试点仍在讨论。"
+  scope: harbor
+  lifecycle { status: candidate }
+  evidence { source: demo quote: "讨论中的计划。" }
+}
+
+fact withdrawn {
+  claim: "A paddleboat is on reserve."
+  scope: harbor
+  lifecycle { status: retracted }
+  evidence { source: demo quote: "Withdrawn plan." }
+}

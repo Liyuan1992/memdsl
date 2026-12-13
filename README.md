@@ -8,6 +8,20 @@
 
 **Agent memory as source code the agent reads itself.**
 
+### Check a workspace before using it (development version)
+
+```bash
+memdsl audit examples/retrieval --json
+memdsl query examples/retrieval -q shipment --scope gallery --json
+memdsl explain examples/retrieval fact:dock_old --impact
+memdsl eval retrieval examples/retrieval --cases examples/retrieval/cases.jsonl
+```
+
+The fictional suite ships in the source tree. Omit `--scope` for broad discovery.
+With an exact scope, ordinary results stay local and applicable hard rules remain
+in MUST. Run a separate compliance check before acting. See the
+[read and evaluation contracts](docs/PUBLIC_API.md#workspace-audit-and-retrieval-evaluation).
+
 ### 0.9 release line with experimental Edges
 
 Version 0.9.0 adds an opt-in `memdsl.workspace.v3` first-class explicit Edge
@@ -573,6 +587,57 @@ declaration does not need an in-place `status: superseded` rewrite.
 ReviewStore does not create Git commits; hosts may add Git integration without
 making core correctness depend on it.
 
+### Parallel drafts (local Python API)
+
+Use a private SQLite file outside the source tree. Each branch holds proposed
+declarations keyed by a host-defined subject, scope and dimension. Only trusted
+local callers with access to the entire workspace should use this API.
+
+```python
+from memdsl.drafts import DraftStore
+from memdsl.draft_review import inspect_draft, stage_draft
+from memdsl.review import ReviewStore, workspace_fingerprint
+
+def compare(db, paths, left_source, right_source):
+    drafts = DraftStore(db)  # a fresh private file for this example
+    base = drafts.start("left", workspace_fingerprint(paths))
+    drafts.fork("right", base)
+    key = "gallery/main/entrance"
+    left = drafts.commit("left", base, {key: left_source},
+                         actor="reader-a", message="Read the first notice")
+    right = drafts.commit("right", base, {key: right_source},
+                          actor="reader-b", message="Read the second notice")
+    return drafts, left, right, drafts.preview(left, right)  # base, merged, conflicts
+```
+
+Inspect both versions and their evidence. Supply exactly one resolution for
+each conflicting key to `drafts.merge("left", left, right, resolutions,
+actor="editor", message="Reconcile the notices")`. Its result is a new head
+with both parents. A resolution can supply fresh source, retain one side, or
+use `None` to drop a draft. This never deletes approved memory. A stale left
+head, unrelated histories or multiple best common ancestors stop a merge.
+`read(head)`, `parents(head)` and `history(head)` expose the snapshot and lineage.
+An explicit resolution that drops a key or restores its original value is
+remembered. A late branch with a competing edit must resolve it again.
+After the source changes, use `drafts.rebase(name, expected, new_fingerprint,
+resolutions, actor=..., message=...)` with a fresh `workspace_fingerprint(paths)`.
+Inspect each existing slot and explicitly carry, replace or drop it. The old
+head remains the parent. Bring both branches to the same baseline before merging.
+
+Run `inspect_draft(drafts, head, paths, review)` with a `ReviewStore`. Check
+`blockers` and `review_dependents`. Only independent single declarations
+without file directives can enter this bridge. It checks the base fingerprint,
+links, competing revisions, explicit conflicts and the combined view. The host
+is responsible for semantic key alignment and deciding whether claims agree.
+`stage_draft(drafts, head, paths, review)` submits one proposal at a time for
+human review. A failure can leave a partial queue. The approval gate checks
+the draft head and slot binding from the proposal audit, the source and
+workspace paths, and validates the actual destination and premises again.
+Use the same workspace paths and a fresh manual review fingerprint for
+each approval. A stale premise or competing revision blocks approval even
+after a fingerprint refresh. The database uses full snapshots. Hashes detect changes against
+a known head but provide no identity or signature verification.
+
 ### What's in the box
 
 - A domain-neutral `.mem` record with provenance, scope, confidence,
@@ -651,6 +716,21 @@ Code: [MIT](LICENSE). Specification ([docs/SPEC.md](docs/SPEC.md)): CC-BY-4.0.
 ---
 
 ## 中文
+
+### 开发版本中的全库检查与回归测试
+
+在源码目录运行以下命令。示例使用虚构的展馆、航运和能源项目。
+
+```bash
+memdsl audit examples/retrieval --json
+memdsl query examples/retrieval -q shipment --scope gallery --json
+memdsl explain examples/retrieval fact:dock_old --impact
+memdsl eval retrieval examples/retrieval --cases examples/retrieval/cases.jsonl
+```
+
+第一条命令统计当前可读声明的来源覆盖、状态、主体和依赖。第二条限定普通结果的范围，
+仍保留适用的硬约束。第三条追踪替代和下游依赖。最后一条按预期分栏和禁止项验证检索。
+省略范围时保留全局搜索。调用方仍需核查任务范围，执行前单独检查约束和授权。
 
 ### 0.9 正式软件版本中的实验 Edge
 
@@ -1149,6 +1229,19 @@ post-review `flag` 不会静默删除记忆。晋升、修订和撤销都要提�
 必须是 lifecycle `active` 才获得关系 authority；旧声明不需要原地改成
 `status: superseded`。
 ReviewStore 不创建 Git commit；宿主可以增加 Git 集成，但核心正确性不依赖 Git。
+
+### 并行草案
+
+Python 的 `DraftStore` 以本地 SQLite 文件保存分支、快照和合并记录。宿主用
+对象、范围和维度定义比较键。两个窗口各自提交后，`preview` 给出共同祖先和
+冲突，`merge` 要求逐项明确处理。删除草案不会撤回正式声明。
+
+合并后先用 `inspect_draft` 检查基线、声明、替代关系及受影响的依赖项。
+`stage_draft` 逐条送人工审核，中途失败可能只入队一部分。每次审批都要复核
+最新工作区和写入目标。审批还会核对提案的草案来源及前提版本。
+源库变化后，用 `rebase` 对每个草案键明确选择保留、改写或丢弃，再基于同一版本合并。
+先前明确丢弃的提案不会因旧分支迟到而自动恢复。此接口限拥有完整访问权的本地调用方，草案库放在
+源码树外。详见上方英文示例。
 
 ### 包里有什么
 

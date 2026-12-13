@@ -20,11 +20,17 @@ Implements the v0.5 schema-driven rule set from the spec:
     duplicate_declaration_id    error    same id declared twice
     duplicate_declaration       warning  same type+subject+scope+claim
     missing_evidence            error    active long-term declaration without evidence
+    invalid_evidence            error    evidence is malformed
+    invalid_lifecycle           error    lifecycle is not a nested block
+    invalid_lifecycle_status    error    unknown or non-scalar status
+    unknown_lifecycle_field     error    unknown nested lifecycle field
+    conflicting_lifecycle_field error    flat and nested values disagree
+    invalid_lifecycle_date      error    invalid date or inverted validity range
     unknown_memory_type         error    no loaded schema defines this type
     missing_required_field      error    type schema requires a missing field
     unknown_type_field          error    strict type schema does not allow a field
     type_force_mismatch         warning  force is outside the type schema policy
-    stale_memory                warning  temporal memory is expired or too old
+    stale_memory                warning  expired declaration or old temporal memory
     module_too_large            warning  module exceeds declaration budget
     invalid_guard               error    guard is not a nested block
     invalid_guard_regex         error    guard contains an invalid regex
@@ -45,11 +51,11 @@ from memdsl.model import (
     EDGE_LIFECYCLE_ACTIONS, Declaration, ReviewableSource, _EDGE_STATUSES,
     _edge_issues, _event_issues,
 )
+from memdsl.schema import _parse_date
 
 STALE_STATE_DAYS = 180
 MODULE_MAX_DECLARATIONS = 50
 
-_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _GUARD_FIELDS = {
     "when_any", "deny_any", "deny_regex", "require_any", "require_regex",
 }
@@ -69,15 +75,6 @@ class Diagnostic:
 
     def render(self) -> str:
         return f"{self.file}:{self.line}: {self.severity}[{self.code}] {self.message}"
-
-
-def _parse_date(value) -> Optional[_dt.date]:
-    if isinstance(value, str) and _DATE_RE.match(value.strip()):
-        try:
-            return _dt.date.fromisoformat(value.strip())
-        except ValueError:
-            return None
-    return None
 
 
 def _present(d: Declaration, field_name: str) -> bool:
@@ -135,6 +132,8 @@ def lint(ws: WorkspaceInput, today: Optional[_dt.date] = None) -> List[Diagnosti
 
     for d in ws.declarations:
         descriptor = d.type_descriptor
+        for code, message in d._structured_issues():
+            error(d, code, f"memory '{d.id}' {message}")
 
         if descriptor is None:
             error(d, "unknown_memory_type",
@@ -146,7 +145,7 @@ def lint(ws: WorkspaceInput, today: Optional[_dt.date] = None) -> List[Diagnosti
                 code = "missing_evidence" if required == "evidence" else "missing_required_field"
                 message = (
                     f"active {d.kind} '{d.name}' has no evidence block "
-                    f"(use lifecycle.status: candidate for unconfirmed memories)"
+                    "(use lifecycle { status: candidate } for unconfirmed memories)"
                     if required == "evidence"
                     else f"memory type '{d.kind}' requires field '{required}'"
                 )
@@ -173,7 +172,7 @@ def lint(ws: WorkspaceInput, today: Optional[_dt.date] = None) -> List[Diagnosti
                 and "evidence" not in descriptor.required_fields):
             error(d, "missing_evidence",
                   f"active {d.kind} '{d.name}' has no evidence block "
-                  f"(use lifecycle.status: candidate for unconfirmed memories)")
+                  "(use lifecycle { status: candidate } for unconfirmed memories)")
 
         # schemas can recommend explicit exceptions for constraints
         if (descriptor is not None
@@ -220,27 +219,25 @@ def lint(ws: WorkspaceInput, today: Optional[_dt.date] = None) -> List[Diagnosti
                  f"memory type '{d.kind}' does not allow force '{d.force}'; "
                  f"allowed: {', '.join(descriptor.allowed_forces)}")
 
-        # temporal lifecycle is also schema-driven
+        # Explicit validity applies to every declaration. Only temporal types
+        # require an observation date and receive age-based reminders.
         if (descriptor is not None
-                and descriptor.has_capability("temporal")
+                and (descriptor.has_capability("temporal")
+                     or d._lifecycle_field("valid_until") is not None)
                 and d.status == "active"):
-            for field_name in ("as_of", "valid_until"):
-                raw_date = d.lifecycle.get(field_name)
-                if raw_date is not None and _parse_date(raw_date) is None:
-                    error(d, "invalid_lifecycle_date",
-                          f"temporal memory '{d.id}' {field_name} must be an "
-                          "ISO date (YYYY-MM-DD)")
-            valid_until = _parse_date(d.lifecycle.get("valid_until"))
-            as_of = _parse_date(d.lifecycle.get("as_of"))
+            temporal = descriptor.has_capability("temporal")
+            lifecycle = d.lifecycle
+            valid_until = _parse_date(lifecycle.get("valid_until"))
+            as_of = _parse_date(lifecycle.get("as_of"))
             stale_code = _code(d, "stale", "stale_memory")
             if valid_until is not None and valid_until < today:
                 warn(d, stale_code,
-                     f"temporal memory '{d.id}' expired on {valid_until.isoformat()}")
-            elif as_of is not None and (today - as_of).days > STALE_STATE_DAYS:
+                     f"memory '{d.id}' expired on {valid_until.isoformat()}")
+            elif temporal and as_of is not None and (today - as_of).days > STALE_STATE_DAYS:
                 warn(d, stale_code,
                      f"temporal memory '{d.id}' as_of {as_of.isoformat()} is older than "
                      f"{STALE_STATE_DAYS} days; re-confirm or supersede it")
-            if as_of is None and "as_of" not in d.lifecycle:
+            if temporal and as_of is None and "as_of" not in lifecycle:
                 warn(d, stale_code, f"temporal memory '{d.id}' has no as_of date")
 
         # access policy is part of the universal declaration envelope

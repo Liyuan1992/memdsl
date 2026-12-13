@@ -11,7 +11,7 @@ from __future__ import annotations
 import datetime as _dt
 import hashlib
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from itertools import chain
 from types import MappingProxyType
@@ -23,9 +23,12 @@ from memdsl.compiler import (
     CompilationDiagnostic,
     CompiledWorkspace,
     WorkspaceInput,
+    _cyclic_components,
+    _supersession_walk,
     ensure_compiled,
 )
 from memdsl.model import Declaration, EXCLUDED_STATUSES
+from memdsl.schema import _parse_date
 
 
 VIEW_CONTRACT_VERSION = "memdsl.resolved_view.phase5.v1"
@@ -66,6 +69,8 @@ ENFORCEMENT_TABLE = MappingProxyType({
         "missing_evidence", "missing_required_field", "unknown_type_field", "unsupported_type_capability",
         "invalid_guard", "invalid_guard_regex", "unknown_guard_field", "invalid_access_policy",
         "unknown_access_policy_field", "invalid_lifecycle_date",
+        "invalid_lifecycle", "invalid_lifecycle_status", "conflicting_lifecycle_field",
+        "unknown_lifecycle_field", "invalid_evidence",
     ),
 })
 
@@ -159,6 +164,47 @@ class ResolvedView:
     def lane_for(self, declaration: Declaration) -> str:
         return self._lane_by_object.get(id(declaration), "excluded")
 
+    def inactive_dependencies(self, full_id: str) -> Tuple[str, ...]:
+        """Readable inactive premises reached via current depends_on chains."""
+        return self._dependency_review(full_id)[0]
+
+    def _dependency_review(self, full_id: str) -> Tuple[Tuple[str, ...], bool]:
+        """Stop at the first unavailable premise on each path and visit cycles once.
+
+        Only the enforcement check needs to know whether a dependency could
+        not be inspected. Never return identities behind a read boundary.
+        """
+        compiled = self.compiled
+        if compiled is None:
+            return (), False
+        root = compiled.resolved_by_id.get(full_id)
+        if (root is None or self.lane_for(root) != "authoritative"
+                or not _readable(root, self.context)):
+            return (), False
+        pending = [full_id]
+        seen = {full_id}
+        inactive = set()
+        incomplete = False
+        while pending:
+            for edge in compiled.outgoing.get(pending.pop(), ()):
+                if edge.relation != "depends_on":
+                    continue
+                key = edge.target_id
+                if edge.status != "resolved" or key is None:
+                    incomplete = True
+                    continue
+                if key in seen:
+                    continue
+                seen.add(key)
+                item = compiled.resolved_by_id.get(key)
+                if item is None or item.status == "candidate" or not _readable(item, self.context):
+                    incomplete = True
+                elif self.lane_for(item) == "authoritative":
+                    pending.append(key)
+                else:
+                    inactive.add(key)
+        return tuple(sorted(inactive)), incomplete
+
     @cached_property
     def _searchable(self):
         return tuple(item for item in self.compiled.searchable_declarations
@@ -188,6 +234,13 @@ class ResolvedView:
             or self.excluded_reasons.get(id(declaration))
             or ()
         )
+
+    def _expiry_gaps(self):
+        """Active source records for which no effective revision remains."""
+        for item in self.excluded:
+            reasons = self.excluded_reasons.get(id(item), ())
+            if (reasons == ("expired",) or "successor_expired" in reasons) and item.status == "active":
+                yield item
 
     def public_counts(self) -> dict:
         unauthorized = {id(item) for item in self.unauthorized}
@@ -261,6 +314,13 @@ class ResolvedView:
                        not str(item.decl_id or "").startswith(("relation_edge:", "relation_edge_event:"))
                        or str(item.decl_id) in readable)
         return tuple(visible)
+
+
+def _validate_scope(scope: Optional[str]) -> Optional[str]:
+    """Scopes are opaque identifiers. Reject malformed routing before reading or checking."""
+    if scope is not None and (not isinstance(scope, str) or not scope or scope.strip() != scope):
+        raise ValueError("scope must be a non-empty string without surrounding whitespace")
+    return scope
 
 
 def _bound_source_view(source):
@@ -351,6 +411,14 @@ def _report_view(compiled: CompiledWorkspace, context: ViewContext) -> ResolvedV
         if compiled.workspace.explicit_edges_enabled else
         tuple(_compiler_diagnostic(item) for item in compiled.diagnostics)
     )
+    if not compiled.workspace.explicit_edges_enabled and "invalid" in compiled.by_status:
+        # Report mode normally avoids a full lint pass. Surface why malformed
+        # declarations were excluded without changing healthy v1 diagnostics.
+        diagnostics += tuple(
+            ViewDiagnostic(code, "error", f"memory '{d.id}' {message}", d.file, d.line, d.id)
+            for d in compiled.by_status["invalid"]
+            for code, message in d._structured_issues()
+        )
     return ResolvedView(
         view_id=_view_id(context),
         context=context,
@@ -371,6 +439,7 @@ def _enforced_view(
     unauthorized = tuple(
         item for item in compiled.declarations if not _readable(item, context))
     unauthorized_objects = {id(item) for item in unauthorized}
+    diagnostics = _revision_enforcement(compiled, context, diagnostics, unauthorized_objects)
     quarantined_objects, reasons, blocking = _quarantine_objects(
         compiled, diagnostics, context.enforcement_mode)
 
@@ -407,6 +476,9 @@ def _enforced_view(
                     authoritative.append(item)
                 else:
                     provisional.append(item)
+        if superseded and ("expired",) in excluded_reasons.values():
+            _mark_expired_revisions(
+                compiled, unavailable, authoritative, excluded, excluded_reasons)
 
     return ResolvedView(
         view_id=_view_id(context), context=context, compiled=compiled, diagnostics=diagnostics,
@@ -416,6 +488,33 @@ def _enforced_view(
         quarantine_reasons=MappingProxyType({key: tuple(sorted(value)) for key, value in reasons.items()}),
         excluded_reasons=MappingProxyType(excluded_reasons),
     )
+
+
+def _mark_expired_revisions(compiled, unavailable, authoritative, excluded, reasons):
+    """Keep corrections append-only even if their final replacement expired.
+
+    A live revision can cover an older record through an expired intermediate.
+    Mark only the chains without a live tip for review. Unreadable or isolated
+    revisions have no authority, including in this backwards walk.
+    """
+    predecessors = {}
+    for edge in compiled.authoritative_supersedes:
+        source = compiled.resolved_by_id.get(edge.source_id)
+        if source is not None and id(source) not in unavailable and edge.target_id is not None:
+            predecessors.setdefault(edge.source_id, []).append(edge.target_id)
+    covered = set()
+    pending = [item.id for item in authoritative if item.id in predecessors]
+    while pending:
+        for prior in predecessors.get(pending.pop(), ()):
+            if prior not in covered:
+                covered.add(prior)
+                pending.append(prior)
+    for item in excluded:
+        key = id(item)
+        if reasons[key] == ("superseded",) and item.id not in covered and item.status == "active":
+            reasons[key] = ("superseded", "successor_expired")
+        elif reasons[key] == ("expired",) and item.id in covered:
+            reasons[key] = ("expired", "superseded")
 
 
 def _exclusion_reason(item, context, superseded):
@@ -455,6 +554,79 @@ def _all_diagnostics(
             enforcement_scope=policy.for_mode(context.enforcement_mode),
         ))
     return tuple(sorted(result, key=_view_diagnostic_sort_key))
+
+
+def _revision_enforcement(compiled, context, diagnostics, unauthorized):
+    """Keep full-graph lint, but enforce only live cycles and unresolved forks."""
+    if compiled.revision_cycle_edge_ids:
+        active_edges = tuple(
+            edge for source, edges in compiled.outgoing.items()
+            if source in compiled.resolved_by_id
+            and compiled.resolved_by_id[source].status == "active"
+            for edge in edges if edge.edge_id in compiled.revision_cycle_edge_ids
+        )
+        active_cycles = set().union(*_cyclic_components(active_edges))
+        # A candidate may close a structural loop, but must not quarantine
+        # an active declaration. Active subcycles still need isolation.
+        diagnostics = tuple(
+            replace(d, enforcement_scope=(
+                "declaration" if d.decl_id in active_cycles else "report"))
+            if d.code == "revision_cycle" else d for d in diagnostics
+        )
+    forks = {d.related_ids[0] for d in diagnostics
+             if d.code == "supersedes_fork" and d.related_ids}
+    if not forks:
+        return diagnostics
+
+    # A join cannot certify itself if some *other* diagnostic invalidates a
+    # participant. An unseen or expired successor must not pick a winner.
+    isolated, _, blocking = _quarantine_objects(
+        compiled, tuple(d for d in diagnostics if d.code != "supersedes_fork"),
+        context.enforcement_mode)
+    unavailable = isolated | unauthorized
+    if blocking:
+        return diagnostics
+    closed = set()
+    elapsed = set()
+    for target in forks:
+        leaves = 0
+        expired_leaf = False
+        for key, children in _supersession_walk(compiled, target):
+            item = compiled.resolved_by_id[key]
+            if id(item) in unavailable:
+                break
+            if _expired(item, context.as_of):
+                # A direct, terminal alternative that has elapsed no longer
+                # competes with its siblings. An expired join or an expired
+                # intermediate must never certify convergence of live paths.
+                parents = {edge.target_id for edge in compiled.outgoing.get(key, ())
+                           if edge.relation == "supersedes" and edge.status == "resolved"}
+                if children or parents != {target}:
+                    break
+                expired_leaf = True
+                continue
+            leaves += int(not children)
+        else:
+            if expired_leaf and leaves <= 1:
+                elapsed.add(target)
+            elif leaves == 1:
+                closed.add(target)
+
+    def classify(diagnostic):
+        if diagnostic.code != "supersedes_fork" or not diagnostic.related_ids:
+            return diagnostic
+        target = diagnostic.related_ids[0]
+        if target in elapsed:
+            return replace(diagnostic, code="expired_supersedes_fork", severity="info",
+                           enforcement_scope="report",
+                           message="At most one revision remains after direct alternatives expired.")
+        if target in closed:
+            return replace(diagnostic, code="resolved_supersedes_fork", severity="info",
+                           enforcement_scope="report",
+                           message="All active revision paths converge on a single successor.")
+        return diagnostic
+
+    return tuple(map(classify, diagnostics))
 
 
 def _quarantine_objects(
@@ -558,13 +730,8 @@ def _readable_explicit_diagnostic_ids(view: ResolvedView) -> set:
 
 
 def _expired(declaration: Declaration, as_of: _dt.date) -> bool:
-    value = declaration.lifecycle.get("valid_until")
-    if value is None:
-        return False
-    try:
-        return _dt.date.fromisoformat(str(value).strip()) < as_of
-    except ValueError:
-        return False
+    value = _parse_date(declaration._lifecycle_field("valid_until"))
+    return value is not None and value < as_of
 
 
 def _compiler_diagnostic(item: CompilationDiagnostic) -> ViewDiagnostic:

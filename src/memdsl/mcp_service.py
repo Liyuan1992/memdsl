@@ -89,13 +89,18 @@ from memdsl.serving import (
     MCP_LIST_SCHEMA,
     MCP_QUERY_SCHEMA,
     ResolvedCursorError,
+    _fit_check,
+    _fit_query_payload,
+    _legacy_list_page,
+    _validated_bytes,
+    _warn_empty_check,
     build_resolved_check,
     build_resolved_explain,
     build_resolved_list,
     build_resolved_query,
 )
 from memdsl.view import (
-    _default_context, _diagnostic_key, _enforcement_summary,
+    _default_context, _diagnostic_key, _enforcement_summary, _validate_scope,
     diagnostic_summary, resolve_view,
 )
 
@@ -278,7 +283,9 @@ class MemdslMCPService:
         if cached and cached[0] == signature:
             return cached[1]
         for _ in range(3):
-            workspace = Workspace.load(paths)
+            # Keep syntax private to each attempt. Every file is still read
+            # and all types, relations and visibility are rebuilt together.
+            workspace, syntax = Workspace._reload_sources(paths, cached[3] if cached else {})
             compiled = compile_workspace(
                 workspace, paths=paths)
             after = source_state_signature(
@@ -287,7 +294,7 @@ class MemdslMCPService:
                 parallel_reads=self._parallel_source_reads,
             )
             if after == signature:
-                self._file_cache = (signature, compiled, paths)
+                self._file_cache = (signature, compiled, paths, syntax)
                 return compiled
             signature = after
         raise ParseError("source kept changing while loading; retry the request")
@@ -705,6 +712,7 @@ class MemdslMCPService:
         module: Optional[str] = None,
         types: Optional[Sequence[str]] = None,
         subject: Optional[str] = None,
+        scope: Optional[str] = None,
         statuses: Optional[Sequence[str]] = None,
         limit: int = CATALOG_DEFAULT_LIMIT,
         max_bytes: int = CATALOG_DEFAULT_MAX_BYTES,
@@ -716,7 +724,7 @@ class MemdslMCPService:
         self.require_scope(SUMMARY_SCOPE)
         return self._navigation_page(
             "catalog", (MCP_CATALOG_SCHEMA, MCP_CATALOG_SCHEMA_V2), _build_memory_catalog,
-            module=module, types=types, subject=subject,
+            module=module, types=types, subject=subject, scope=scope,
             statuses=statuses, limit=limit, max_bytes=max_bytes, cursor=cursor,
             order=order, representation=representation,
         )
@@ -728,6 +736,7 @@ class MemdslMCPService:
         kinds: Optional[Sequence[str]] = None,
         types: Optional[Sequence[str]] = None,
         subject: Optional[str] = None,
+        scope: Optional[str] = None,
         limit: int = 8,
         max_bytes: int = DEFAULT_READ_MAX_BYTES,
     ) -> dict:
@@ -741,20 +750,31 @@ class MemdslMCPService:
                 next_actions=["Provide a non-empty query."],
             )
         compiled, error = self._compile_for_read(schema)
-        if error is not None:
-            return error
-        limit = _clamp_int(limit, 1, 50, 8)
-        view = self.resolved_view(compiled)
-        if view.enforcement_active:
+        view = self.resolved_view(compiled) if error is None else None
+        limit = _clamp_int(limit, 0, 50, 8)
+        if view is not None and view.enforcement_active:
             return _resolved_read(
                 "query", MCP_QUERY_SCHEMA, build_resolved_query, view, query_text,
-                kinds=kinds, types=types, subject=subject, limit=limit, max_bytes=max_bytes,
+                kinds=kinds, types=types, subject=subject, scope=scope, limit=limit, max_bytes=max_bytes,
             )
+        try:
+            _validate_scope(scope)
+            byte_limit = _validated_bytes(max_bytes)
+        except (TypeError, ValueError, OverflowError) as exc:
+            return _invalid_request(
+                schema, "invalid_query_request", str(exc),
+                next_actions=["Correct the query scope or budget and retry."])
+        if error is not None:
+            if json_size(error) > byte_limit:
+                error.update(error="Workspace diagnostic exceeds max_bytes.",
+                             truncated=True, completeness="blocked")
+            return error
         pack = _build_evidence_pack(
             view, query_text,
             kinds=list(kinds) if kinds else None,
             types=list(types) if types else None,
             subject=subject or None,
+            scope=scope,
             limit=limit,
         )
         pack_dict = pack.as_dict()
@@ -808,8 +828,8 @@ class MemdslMCPService:
                 "(see vocabulary.subjects/aliases/scopes/types), or call "
                 "memory_list to browse declarations."
             )
-            payload["vocabulary"] = workspace_vocabulary(compiled)
-        return payload
+            payload["vocabulary"] = workspace_vocabulary(compiled, scope=scope)
+        return _fit_query_payload(payload, byte_limit, legacy_must=pack.must)
 
     def trace(
         self,
@@ -862,8 +882,25 @@ class MemdslMCPService:
         decl_id: str,
         *,
         max_bytes: int = DEFAULT_READ_MAX_BYTES,
+        impact: bool = False,
     ) -> dict:
         self.require_scope(SEARCH_SCOPE)
+        schema = "memdsl.mcp.explain.v1"
+        try:
+            _validated_bytes(max_bytes)
+        except ValueError as exc:
+            return _invalid_request(schema, "invalid_explain_request", str(exc))
+        payload = self._explain(decl_id, max_bytes, impact)
+        if json_size(payload) <= max_bytes:
+            return payload
+        if "rendered_text" in payload:
+            payload.pop("rendered_text")
+            payload.update(truncated=True, completeness="partial")
+            if json_size(payload) <= max_bytes:
+                return payload
+        return _read_too_large(payload)
+
+    def _explain(self, decl_id, max_bytes, impact):
         schema = "memdsl.mcp.explain.v1"
         ref = str(decl_id or "").strip()
         if not ref:
@@ -876,6 +913,9 @@ class MemdslMCPService:
         if error is not None:
             return error
         view = self.resolved_view(compiled)
+        if impact:
+            from memdsl.audit import declaration_impact
+            return declaration_impact(view, ref, max_bytes=max_bytes)
         if (
             compiled.workspace.explicit_edges_enabled
             and ref.startswith(("relation_edge:", "explicit_edge:"))
@@ -955,6 +995,11 @@ class MemdslMCPService:
         """Preflight a proposed action or draft against applicable MUST rules."""
         self.require_scope(SEARCH_SCOPE)
         schema = "memdsl.mcp.check.v1"
+        try:
+            _validate_scope(scope)
+            _validated_bytes(max_bytes)
+        except ValueError as exc:
+            return _invalid_request(schema, "invalid_check_request", str(exc))
         task_text = str(task or "").strip()
         candidate_text = str(candidate or "").strip()
         if not task_text or not candidate_text:
@@ -967,7 +1012,7 @@ class MemdslMCPService:
             )
         compiled, error = self._compile_for_read(schema)
         if error is not None:
-            return error
+            return error if json_size(error) <= max_bytes else _read_too_large(error)
         view = self.resolved_view(compiled)
         if view.enforcement_active:
             return _resolved_read(
@@ -977,14 +1022,14 @@ class MemdslMCPService:
         pack = check_compliance(
             compiled, task_text, candidate_text,
             subject=subject or None,
-            scope=scope or None,
+            scope=scope,
             exceptions=list(exceptions or []),
         )
         next_action = {
             "block": "Do not use the candidate. Revise it to remove every cited violation, then call memory_check again.",
             "needs_review": "Do not assume approval. Route each unknown constraint to a human or semantic evaluator.",
         }.get(pack.verdict, "The deterministic guard checks passed; continue to respect the cited MUST declarations.")
-        return _success(
+        payload = _success(
             schema, pack.verdict,
             compliance_pack=pack.as_dict(),
             rendered_text=pack.render_text(),
@@ -994,6 +1039,8 @@ class MemdslMCPService:
             ),
             next_actions=[next_action],
         )
+        _warn_empty_check(payload)
+        return _fit_check(payload, max_bytes)
 
     def list_declarations(
         self,
@@ -1006,18 +1053,29 @@ class MemdslMCPService:
         max_bytes: int = DEFAULT_READ_MAX_BYTES,
         cursor: Optional[str] = None,
         include_quarantined_metadata: bool = True,
+        scope: Optional[str] = None,
     ) -> dict:
         self.require_scope(SUMMARY_SCOPE)
         schema = "memdsl.mcp.list.v1"
+        try:
+            _validate_scope(scope)
+            _validated_bytes(max_bytes)
+        except ValueError as exc:
+            return _invalid_request(schema, "invalid_list_request", str(exc))
         compiled, error = self._compile_for_read(schema)
         if error is not None:
-            return error
+            return error if json_size(error) <= max_bytes else _read_too_large(error)
         view = self.resolved_view(compiled)
         requested_type = memory_type or kind
         if (
             compiled.workspace.explicit_edges_enabled
             and requested_type in {"relation_edge", "explicit_edge"}
         ):
+            if scope is not None:
+                return _failure(
+                    "memdsl.mcp.list.explicit-edge.experimental.v1", "invalid",
+                    error="explicit_edges_do_not_use_scope_filter",
+                )
             if subject:
                 return _failure(
                     "memdsl.mcp.list.explicit-edge.experimental.v1", "invalid",
@@ -1054,7 +1112,7 @@ class MemdslMCPService:
         if view.enforcement_active:
             return _resolved_read(
                 "list", MCP_LIST_SCHEMA, build_resolved_list, view, kind=kind, memory_type=memory_type,
-                subject=subject, limit=limit, max_bytes=max_bytes, cursor=cursor,
+                subject=subject, scope=scope, limit=limit, max_bytes=max_bytes, cursor=cursor,
                 include_provisional=True, include_quarantined_metadata=include_quarantined_metadata,
             )
         limit = _clamp_int(limit, 1, 500, 100)
@@ -1062,25 +1120,24 @@ class MemdslMCPService:
             compiled.declarations
             if include_inactive else current_declarations(compiled)
         )
-        items = []
-        for d in pool:
-            if requested_type and d.kind != requested_type:
-                continue
-            if subject and d.subject != subject:
-                continue
-            items.append({
+        matches = [d for d in pool
+                   if (not requested_type or d.kind == requested_type)
+                   and (not subject or d.subject == subject)
+                   and (scope is None or d.scope == scope)]
+
+        def render(d):
+            return {
                 **_declaration_fields(d, "id", "type", "kind", "runtime_role", "capabilities",
                                       "subject", "scope", "status"),
                 "claim": _truncate(d.claim_text, 200),
                 "file": d.file,
                 "line": d.line,
                 "has_evidence": bool(d.evidence),
-            })
-        return _success(
-            schema,
-            total=len(items),
-            items=items[:limit],
-            next_actions=["Call memory_explain on an id to see its evidence and relations."],
+            }
+        return _resolved_read(
+            "list", schema, _legacy_list_page, view, matches, render,
+            filters=[requested_type, subject, scope, include_inactive],
+            limit=limit, max_bytes=max_bytes, cursor=cursor,
         )
 
     def list_types(self) -> dict:
@@ -1413,6 +1470,11 @@ def _success(schema: str, status: str = "ok", **fields) -> dict:
 def _failure(schema: str, status: str, **fields) -> dict:
     """Common prefix for failed MCP operations, followed by surface-specific fields."""
     return {"ok": False, "schema_version": schema, "status": status, **fields}
+
+
+def _read_too_large(payload):
+    return _failure(payload["schema_version"], "budget_limited", truncated=True,
+                    completeness="incomplete", next_actions=["Increase max_bytes and retry."])
 
 
 def _diagnostic_failure(schema: str, code: str, message: str, **fields) -> dict:

@@ -17,10 +17,10 @@ import stat as _stat
 from collections import Counter, defaultdict
 from contextlib import ExitStack
 from threading import Lock
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
+from typing import Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 from memdsl._source_paths import SourceBindings, path_label, source_directories
 from memdsl._wire import digest_json as _digest_json
@@ -280,6 +280,50 @@ class CompiledWorkspace:
         """Whether this declaration's subject may affect strict alias routing."""
         return self._subject_routable.get(id(declaration), True)
 
+    @cached_property
+    def _successors(self) -> Mapping[str, Tuple[str, ...]]:
+        by_target = defaultdict(set)
+        for edge in self.authoritative_supersedes:
+            if edge.target_id is not None:
+                by_target[edge.target_id].add(edge.source_id)
+        return MappingProxyType({
+            target: tuple(sorted(values)) for target, values in by_target.items()
+        })
+
+
+def _supersession_walk(compiled: CompiledWorkspace, target_id: str, can_follow=None):
+    """Yield each reachable successor once, even after a many-parent join."""
+    def successors(key):
+        ids = compiled._successors.get(key, ())
+        return ids if can_follow is None else tuple(x for x in ids if can_follow(x))
+
+    queue = list(successors(target_id))
+    seen = {target_id}
+    while queue:
+        current = queue.pop()
+        if current not in seen:
+            seen.add(current)
+            children = successors(current)
+            yield current, children
+            queue.extend(children)
+
+
+def supersession_heads(
+    compiled: CompiledWorkspace, target_id: str, *,
+    can_follow: Optional[Callable[[str], bool]] = None,
+) -> Tuple[str, ...]:
+    """Terminal successors of a full ID, or () if none.
+
+    Pure topology over the active, uniquely linked, acyclic supersedes graph.
+    A single terminal successor proves convergence, not permission or approval.
+    Optional can_follow(full_id) prunes paths before traversing them. Consumers
+    must separately check the current view and the chain of evidence.
+    """
+    return tuple(sorted(
+        key for key, children in _supersession_walk(compiled, target_id, can_follow)
+        if not children
+    ))
+
 
 WorkspaceInput = Union[Workspace, CompiledWorkspace]
 
@@ -321,26 +365,34 @@ def compile_workspace(
     first_by_id: Dict[str, Declaration] = {}
     first_by_name: Dict[str, Declaration] = {}
     for declaration in declarations:
-        first_by_id.setdefault(declaration.id, declaration)
+        identifier = declaration.id
+        first_by_id.setdefault(identifier, declaration)
         first_by_name.setdefault(declaration.name, declaration)
-        occurrences_by_id[declaration.id].append(declaration)
+        occurrences_by_id[identifier].append(declaration)
     ordered = []
     for identifier in sorted(occurrences_by_id):
         occurrences = occurrences_by_id[identifier]
         if len(occurrences) > 1:
             occurrences.sort(key=_declaration_sort_key)
         ordered.extend(occurrences)
+    active_symbols_by_name: Dict[str, List[Declaration]] = defaultdict(list)
     for declaration in ordered:
+        role = declaration.runtime_role
+        status = declaration.status
+        subject = declaration.subject
+        scope = declaration.scope
         postings["by_name"][declaration.name].append(declaration)
         postings["by_module"][declaration.module or ""].append(declaration)
         postings["by_type"][declaration.kind].append(declaration)
-        postings["by_runtime_role"][declaration.runtime_role].append(declaration)
-        postings["by_status"][declaration.status].append(declaration)
-        if declaration.subject:
-            postings["by_subject"][declaration.subject].append(declaration)
-        if declaration.scope:
-            postings["by_scope"][declaration.scope].append(declaration)
-        if declaration.runtime_role == "symbol":
+        postings["by_runtime_role"][role].append(declaration)
+        postings["by_status"][status].append(declaration)
+        if subject:
+            postings["by_subject"][subject].append(declaration)
+        if scope:
+            postings["by_scope"][scope].append(declaration)
+        if role == "symbol":
+            if status == "active" and status not in EXCLUDED_STATUSES:
+                active_symbols_by_name[declaration.name].append(declaration)
             raw_aliases = declaration.fields.get("aliases", [])
             if isinstance(raw_aliases, list):
                 for alias in raw_aliases:
@@ -359,14 +411,6 @@ def compile_workspace(
     def resolve(reference: str) -> ReferenceResolution:
         return _resolve_reference(reference, frozen_occurrences, frozen_names)
 
-    active_symbols_by_name: Dict[str, List[Declaration]] = defaultdict(list)
-    for declaration in declarations:
-        if (
-            declaration.runtime_role == "symbol"
-            and declaration.status == "active"
-            and declaration.status not in EXCLUDED_STATUSES
-        ):
-            active_symbols_by_name[declaration.name].append(declaration)
     uses_by_file, visibility_by_declaration = _compile_use_visibility(
         workspace=workspace,
         declarations=declarations,
@@ -390,14 +434,13 @@ def compile_workspace(
     outgoing: Dict[str, list] = defaultdict(list)
     incoming: Dict[str, list] = defaultdict(list)
     legacy_incoming: Dict[str, list] = defaultdict(list)
-    source_occurrences = {
-        id(declaration): ordinal
-        for ordinal, declaration in enumerate(ordered)
-    }
+    source_occurrences = None
     for declaration in declarations:
         ordinal = 0
         for relation, targets in declaration.relations().items():
             for target_ref in targets:
+                if source_occurrences is None:
+                    source_occurrences = {id(item): i for i, item in enumerate(ordered)}
                 resolution = resolve(target_ref)
                 visibility = "legacy"
                 edge_status = resolution.status
@@ -774,17 +817,22 @@ def _compile_use_visibility(
                           tuple(s.line for s in doc.module_statements))
 
     owners = {}
+    mode = workspace.linking_visibility
+    uses_by_file: Dict[str, List[UseResolution]] = {}
     for declaration in declarations:
+        if mode == "legacy" and not declaration.uses:
+            # Legacy workspaces never consult per-declaration visibility.
+            uses_by_file.setdefault(str(declaration.file), [])
+            continue
         ctx = _UseContext(str(declaration.file), declaration.module or "",
                           tuple(declaration.uses), tuple(declaration.module_statements))
-        owners[id(declaration)] = ctx
+        if mode != "legacy":
+            owners[id(declaration)] = ctx
         if ctx not in locations:
             locations[ctx] = ((declaration.line,) * len(ctx.uses),
                               (declaration.line,) * len(ctx.module_names))
 
-    mode = workspace.linking_visibility
     module_names = {name for name in by_module if name}
-    uses_by_file: Dict[str, List[UseResolution]] = {}
     context_imports = {}
 
     def resolve_use(file: str, target: str, line: int, may_import: bool) -> UseResolution:
@@ -852,9 +900,10 @@ def _compile_subject_visibility(
     diagnostics: List[CompilationDiagnostic],
 ) -> Dict[int, bool]:
     routable: Dict[int, bool] = {}
+    if workspace.linking_visibility == "legacy":
+        return routable  # subject_is_routable defaults to true
     for declaration in declarations:
-        if not declaration.subject or workspace.linking_visibility == "legacy":
-            routable[id(declaration)] = True
+        if not declaration.subject:
             continue
         candidates = tuple(active_symbols_by_name.get(declaration.subject, ()))
         if len(candidates) != 1:
@@ -1237,8 +1286,7 @@ def _read_source_signature(paths, extra_schema_files, mapper):
     roots = _roots_for_paths(normalized)
 
     def inspect_file(path, parallel=False):
-        label = (_label_for_resolved_path(_canonical_local_path(path), roots) if parallel
-                 else _fingerprint_label(path, roots))
+        label = _fingerprint_label(path, roots)
         try:
             stat = os.stat(path)
             if parallel and not _stat.S_ISREG(stat.st_mode):
@@ -1387,10 +1435,8 @@ def _source_input_files(
     *,
     mapper=None,
 ) -> set:
-    canonicalize = _canonical_local_path if mapper is not None else os.path.realpath
-
     def resolve(path):
-        target = canonicalize(path)
+        target = _canonical_local_path(path)
         return bindings.record(path, target) if bindings is not None else target
     files = set()
     manifests = set()
@@ -1441,14 +1487,10 @@ def _normalized_paths(paths: Iterable[Union[str, os.PathLike]]) -> Tuple[str, ..
 
 
 def _roots_for_paths(paths: Sequence[str]) -> Tuple[str, ...]:
-    roots = {
-        os.path.normcase(os.path.realpath(
-            path if os.path.isdir(path) else os.path.dirname(path)
-        )): os.path.realpath(
-            path if os.path.isdir(path) else os.path.dirname(path)
-        )
-        for path in paths
-    }
+    roots = {}
+    for path in paths:
+        root = _canonical_local_path(path if os.path.isdir(path) else os.path.dirname(path))
+        roots[os.path.normcase(root)] = root
     return tuple(roots[key] for key in sorted(roots))
 
 
@@ -1458,7 +1500,7 @@ _label_for_resolved_path = lru_cache(maxsize=1024)(path_label)
 
 
 def _fingerprint_label(path: str, roots: Sequence[str]) -> str:
-    return _label_for_resolved_path(os.path.realpath(path), tuple(roots))
+    return _label_for_resolved_path(_canonical_local_path(path), tuple(roots))
 
 
 def _freeze_index(index, order=None):

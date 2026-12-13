@@ -1,7 +1,6 @@
 """Phase 5 access-filtered, quarantine-aware read envelopes.
 
-These builders are new contracts.  Legacy/report callers continue to use the
-v1 Map, EvidencePack, list, explain, and compliance payloads unchanged.
+The bounded query response and empty-check warning are shared with MCP v1.
 """
 
 from __future__ import annotations
@@ -20,9 +19,9 @@ from memdsl.compliance import (
     applicable_constraints_from,
     check_compliance,
 )
-from memdsl.model import _declaration_fields, Declaration
+from memdsl.model import RELATION_FIELDS, _declaration_fields, Declaration
 from memdsl.query import build_resolved_evidence_pack
-from memdsl.view import ResolvedView, _declaration_sort_key
+from memdsl.view import ResolvedView, _declaration_sort_key, _validate_scope
 
 
 QUERY_SCHEMA = "memdsl.query.v2"
@@ -54,6 +53,7 @@ def build_resolved_query(
     kinds: Optional[Sequence[str]] = None,
     types: Optional[Sequence[str]] = None,
     subject: Optional[str] = None,
+    scope: Optional[str] = None,
     limit: int = 8,
     max_bytes: int = DEFAULT_READ_MAX_BYTES,
     schema_version: str = QUERY_SCHEMA,
@@ -71,24 +71,26 @@ def build_resolved_query(
         kinds=list(kinds) if kinds else None,
         types=list(types) if types else None,
         subject=subject or None,
+        scope=scope,
         limit=max(0, min(50, int(limit))),
     )
     status = pack.status
     if (
         status == "no_match"
         and subject
-        and any(item.subject == subject for item in view.unauthorized)
+        and any(item.subject == subject and (scope is None or item.scope == scope)
+                for item in view.unauthorized)
     ):
         status = "unauthorized"
     payload = {
         "ok": status not in {"compiler_error", "unauthorized"},
         "schema_version": schema_version,
         "status": status,
-        "view": view.envelope(include_diagnostics=False),
+        "view": view.envelope(include_diagnostics=False, include_quarantined=scope is None),
         "evidence_pack": pack.as_dict(),
         "completeness": (
             "blocked" if status in {"compiler_error", "unauthorized"}
-            else "complete"),
+            else "partial" if pack.trace.get("truncated") else "complete"),
         "truncated": bool(pack.trace.get("truncated")),
         "boundary": (
             "Only authoritative declarations can enter MUST/SHOULD/CONTEXT or "
@@ -108,6 +110,7 @@ def build_resolved_list(
     kind: Optional[str] = None,
     memory_type: Optional[str] = None,
     subject: Optional[str] = None,
+    scope: Optional[str] = None,
     limit: int = 100,
     max_bytes: int = DEFAULT_READ_MAX_BYTES,
     cursor: Optional[str] = None,
@@ -126,6 +129,7 @@ def build_resolved_list(
         )
     requested_type = str(memory_type or kind or "").strip()
     requested_subject = str(subject or "").strip()
+    _validate_scope(scope)
     source = list(view.authoritative)
     if include_provisional:
         source.extend(view.provisional)
@@ -133,6 +137,7 @@ def build_resolved_list(
         return sorted(
             (item for item in items
              if not requested_type or item.kind == requested_type
+             if scope is None or item.scope == scope
              if not requested_subject or item.subject == requested_subject),
             key=_declaration_sort_key,
         )
@@ -144,6 +149,7 @@ def build_resolved_list(
         "view_id": view.view_id,
         "type": requested_type,
         "subject": requested_subject,
+        **({"scope": scope} if scope is not None else {}),
         "include_provisional": include_provisional,
         "include_quarantined_metadata": include_quarantined_metadata,
     })
@@ -161,11 +167,14 @@ def build_resolved_list(
 
     unauthorized = bool(
         requested_subject
-        and any(item.subject == requested_subject for item in view.unauthorized)
+        and any(item.subject == requested_subject and (scope is None or item.scope == scope)
+                for item in view.unauthorized)
         and not declarations
     )
 
-    envelope = view.envelope(include_diagnostics=False)
+    envelope = view.envelope(include_diagnostics=False, include_quarantined=False)
+
+    show_preview = include_quarantined_metadata and not unauthorized
 
     def payload_for(selected: Sequence[dict]) -> dict:
         next_offset = offset + len(selected)
@@ -186,6 +195,7 @@ def build_resolved_list(
             "filters": {
                 "type": requested_type or None,
                 "subject": requested_subject or None,
+                **({"scope": scope} if scope is not None else {}),
             },
             "returned_items": len(selected),
             "available_items": len(declarations),
@@ -201,13 +211,20 @@ def build_resolved_list(
                 "Call explain on an authoritative or provisional id."
             ],
         }
-        if include_quarantined_metadata and not unauthorized:
+        if show_preview:
             payload.update(view._quarantine_preview(quarantined, "quarantined_matches"))
+        elif include_quarantined_metadata and quarantined and not unauthorized:
+            payload["quarantined_matches_truncated"] = True
+            payload.update(completeness="partial", truncated=True)
         return payload
 
     # The final page has no cursor. It may fit even when a shorter partial
     # page would exceed the byte limit because of its continuation metadata.
     page = [_list_item(view, item) for item in declarations[offset:offset + page_limit]]
+    if (show_preview and quarantined and
+            _json_bytes(payload_for(page[:1])) > byte_limit and
+            _json_bytes(payload_for(page)) > byte_limit):
+        show_preview = False
     if offset + len(page) == len(declarations):
         complete = payload_for(page)
         if _json_bytes(complete) <= byte_limit:
@@ -222,6 +239,45 @@ def build_resolved_list(
         result.pop("quarantined_matches", None)
         result.pop("quarantined_matches_truncated", None)
     return _fit_or_budget(result, schema_version, view, byte_limit)
+
+
+def _legacy_list_page(view, declarations, render, *, filters, limit, max_bytes,
+                      cursor, schema_version):
+    """Keep the v1 item shape and total. Bind continuation to the exact selection."""
+    context = {
+        "v": READ_CURSOR_VERSION,
+        "source_fingerprint": view.context.source_fingerprint,
+        "view_id": view.view_id,
+        "request_hash": _digest_json([schema_version, filters]),
+    }
+    offset = _decode_cursor(cursor, context) if cursor else 0
+    total = len(declarations)
+    if offset > total:
+        raise ResolvedCursorError("invalid_cursor", "cursor offset exceeds available declarations")
+
+    def payload_for(items):
+        end = offset + len(items)
+        more = end < total
+        return {
+            "schema_version": schema_version, "ok": True, "status": "ok",
+            "total": total, "items": items, "truncated": more,
+            "completeness": "partial" if more else "complete",
+            "next_cursor": _encode_cursor(context, end) if more else None,
+            "next_actions": ["Continue with next_cursor and the same filters."
+                             if more else "Call memory_explain on an id to see its evidence and relations."],
+        }
+
+    page = [render(item) for item in declarations[offset:offset + limit]]
+    # A cursor-free last page can be smaller than a shorter partial page.
+    if offset + len(page) == total:
+        full = payload_for(page)
+        if _json_bytes(full) <= max_bytes:
+            return full
+        page = page[:-1]
+    selected = fitting_prefix(page, lambda items: _json_bytes(payload_for(items)) <= max_bytes)
+    if not selected:
+        return _budget_limited(schema_version, view, max_bytes)
+    return payload_for(selected)
 
 
 def build_resolved_explain(
@@ -295,7 +351,7 @@ def build_resolved_explain(
         "status": "ok" if lane == "authoritative" else "provisional_only",
         "view": view.envelope(include_diagnostics=False),
         "classification": lane,
-        "declaration": _declaration_payload(declaration),
+        "declaration": _declaration_payload(declaration, outgoing),
         "outgoing": outgoing,
         "incoming": incoming,
         "completeness": "complete",
@@ -327,6 +383,7 @@ def build_resolved_check(
     schema_version: str = CHECK_SCHEMA,
 ) -> dict:
     """Evaluate compliance without silently omitting hidden/quarantined rules."""
+    _validate_scope(scope)
     byte_limit = _validated_bytes(max_bytes)
     task_text = str(task or "").strip()
     candidate_text = str(candidate or "").strip()
@@ -342,16 +399,19 @@ def build_resolved_check(
 
     def applicable(declarations):
         return applicable_constraints_from(
-            declarations, task_text, candidate_text, subject=subject, scope=scope)
+            declarations, task_text, candidate_text, subject=subject, scope=scope, include_invalid=True)
 
-    if applicable(view.unauthorized):
+    pack = check_compliance(
+        view, task_text, candidate_text, subject=subject, scope=scope, exceptions=exceptions,
+    )
+    if pack.verdict != "block" and applicable(view.unauthorized):
         return _check_blocked(
             schema_version, "unauthorized", view, byte_limit,
             "At least one potentially applicable constraint is not readable in "
             "this trusted-principal context; no id or count is disclosed.")
 
     quarantined_constraints = applicable(view.quarantined)
-    if quarantined_constraints:
+    if pack.verdict != "block" and quarantined_constraints:
         payload = _check_blocked(
             schema_version, "quarantined", view, byte_limit,
             "At least one potentially applicable constraint is quarantined; "
@@ -360,16 +420,8 @@ def build_resolved_check(
             {"id": item.id, "reasons": list(view.reasons_for(item))}
             for item in quarantined_constraints
         ]
-        return _fit_or_budget(payload, schema_version, view, byte_limit)
+        return _fit_blocked_check(payload, byte_limit)
 
-    pack = check_compliance(
-        view,
-        task_text,
-        candidate_text,
-        subject=subject,
-        scope=scope,
-        exceptions=exceptions,
-    )
     pack_payload = pack.as_dict()
     _sanitize_paths(pack_payload)
     pack_payload["candidate_sha256"] = hashlib.sha256(
@@ -389,11 +441,48 @@ def build_resolved_check(
             "Quarantined or unreadable applicable constraints never degrade to ALLOW."
         ),
     }
-    if _json_bytes(payload) > byte_limit:
-        _strip_evidence(pack_payload)
-        payload["truncated"] = True
-        payload["completeness"] = "partial"
-    return _fit_or_budget(payload, schema_version, view, byte_limit)
+    _warn_empty_check(payload)
+    return _fit_check(payload, byte_limit)
+
+
+def _fit_check(payload, byte_limit):
+    """Never erase an observed BLOCK or let a missing evaluation look like approval."""
+    if _json_bytes(payload) <= byte_limit:
+        return payload
+    pack = payload["compliance_pack"]
+    payload.pop("rendered_text", None)
+    payload.update(truncated=True, completeness="partial")
+    if "candidate" in pack:
+        text = pack.pop("candidate")
+        pack.update(candidate_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                    candidate_chars=len(text))
+    if _json_bytes(payload) <= byte_limit:
+        return payload
+    _strip_evidence(pack)
+    if _json_bytes(payload) <= byte_limit:
+        return payload
+    verdict = "block" if pack["verdict"] == "block" else "needs_review"
+    return {
+        "schema_version": payload["schema_version"], "ok": False, "status": verdict,
+        "verdict": verdict, "error": "budget_limited", "truncated": True,
+        "completeness": "incomplete",
+        "next_actions": ["Do not proceed. Increase max_bytes for the full evaluation."],
+    }
+
+
+def _warn_empty_check(payload: dict) -> None:
+    """Keep the legacy verdict while making the lack of coverage explicit."""
+    pack = payload["compliance_pack"]
+    if pack["verdict"] != "allow" or pack["evaluated"]:
+        return
+    message = "No constraints were evaluated. ALLOW does not authorize the action."
+    payload["coverage"] = "no_constraints_evaluated"
+    payload["boundary"] += " " + message
+    payload["next_actions"] = [
+        "Verify the applicable subject and scope, then repeat the check before acting."
+    ]
+    if "rendered_text" in payload:
+        payload["rendered_text"] += "\n\n" + message
 
 
 def _check_blocked(
@@ -415,7 +504,15 @@ def _check_blocked(
             "Repair source or obtain a trusted authorized evaluation, then rerun check."
         ],
     }
-    return _fit_or_budget(payload, schema_version, view, byte_limit)
+    return _fit_blocked_check(payload, byte_limit)
+
+
+def _fit_blocked_check(payload, byte_limit):
+    if _json_bytes(payload) <= byte_limit:
+        return payload
+    return {"schema_version": payload["schema_version"], "status": payload["status"],
+            "ok": False, "verdict": "needs_review", "completeness": "blocked",
+            "truncated": True, "next_actions": ["Do not proceed. Increase max_bytes for details."]}
 
 
 def _query_next_actions(status: str) -> List[str]:
@@ -432,43 +529,86 @@ def _query_next_actions(status: str) -> List[str]:
     return ["Explain authoritative ids before citing their evidence."]
 
 
-def _fit_query_payload(payload: dict, byte_limit: int) -> dict:
+def _fit_query_payload(payload: dict, byte_limit: int, *, legacy_must=()) -> dict:
+    """Fit canonical UTF-8 bytes without returning a partial hard rule or conflict."""
+    pack = payload.get("evidence_pack", {})
+    if pack.get("review_hints"):
+        payload["next_actions"].append(
+            "Review evidence_pack.review_hints before relying on the affected declarations.")
     if _json_bytes(payload) <= byte_limit:
         return payload
-    pack = payload.get("evidence_pack", {})
     _strip_evidence(pack)
     payload["truncated"] = True
     payload["completeness"] = "partial"
+    if pack:
+        pack["search_trace"]["truncated"] = True
+        payload["next_actions"].append(
+            "Partial result. Increase max_bytes before inferring that information is absent.")
     if _json_bytes(payload) <= byte_limit:
         return payload
+    if "rendered_text" in payload:
+        # v1 renders exceptions only in text. Preserve them in structured
+        # MUST before dropping the duplicate rendering or shortening lanes.
+        for row, declaration in zip(pack["must"], legacy_must):
+            if "exceptions" in declaration.fields:
+                row["exceptions"] = declaration.fields["exceptions"]
+        del payload["rendered_text"]
+        if _json_bytes(payload) <= byte_limit:
+            return payload
+    if "vocabulary" in payload:
+        del payload["vocabulary"]
+        payload["next_actions"] = [
+            "Partial result. Retry with a larger max_bytes or browse memory_catalog."]
+        if _json_bytes(payload) <= byte_limit:
+            return payload
+
+    # Never leave a two-ended conflict with one endpoint missing. References
+    # can be either full ids or unique bare names. Hints use full ids.
+    required = set()
+    for conflict in pack.get("conflicts", ()):
+        required.update((conflict["id"], conflict["conflicts_with"]))
+    for hint in pack.get("review_hints", ()):
+        required.add(hint["id"])
+        required.update(hint["related_ids"])
+    # A successful response must retain at least one actual hit. Do not
+    # silently turn an active match into an empty or provisional-only pack.
+    for lane in ("must", "should", "context", "provisional"):
+        if pack.get(lane):
+            required.add(pack[lane][0]["id"])
+            break
     for lane in ("provisional", "context", "should"):
         items = pack.get(lane)
         if not isinstance(items, list) or not items:
             continue
         original = items[:]
-        items.clear()
-        if _json_bytes(payload) <= byte_limit:
-            # Each additional item strictly increases canonical JSON size.
-            def fits(prefix):
-                items[:] = prefix
-                return _json_bytes(payload) <= byte_limit
+        pinned = {i for i, item in enumerate(original)
+                  if item["id"] in required or item["id"].partition(":")[2] in required}
+        optional = [i for i in range(len(original)) if i not in pinned]
+        if not optional:
+            continue
 
-            items[:] = fitting_prefix(original, fits)
+        def select(prefix):
+            keep = pinned.union(prefix)
+            items[:] = [item for i, item in enumerate(original) if i in keep]
+            return _json_bytes(payload) <= byte_limit
+
+        if select([]):
+            select(fitting_prefix(optional, select))
             return payload
-    schema_version = payload.get("schema_version", QUERY_SCHEMA)
-    view = payload.get("view", {})
-    return {
+    result = {
         "ok": False,
-        "schema_version": schema_version,
+        "schema_version": payload["schema_version"],
         "status": "budget_limited",
-        "view": view,
         "completeness": "incomplete",
         "truncated": True,
         "next_actions": [
-            "Increase max_bytes or narrow query filters; no apparently complete "
-            "authority result is returned."
+            "Increase max_bytes or narrow the query. No usable authority result fits."
         ],
     }
+    if "view" in payload:
+        # Quarantine and diagnostic metadata can itself exceed the budget.
+        result["view"] = {k: payload["view"][k] for k in ("schema_version", "status", "view")}
+    return result
 
 
 def _strip_evidence(payload: dict) -> None:
@@ -498,14 +638,20 @@ def _list_item(view: ResolvedView, declaration: Declaration) -> dict:
     }
 
 
-def _declaration_payload(declaration: Declaration) -> dict:
+def _declaration_payload(declaration: Declaration, outgoing) -> dict:
+    # Do not reintroduce filtered endpoints through raw fields or the second
+    # representation of a relation. Rebuild only the visible, resolved links.
+    relations = {}
+    for edge in outgoing:
+        relations.setdefault(edge["relation"], []).append(edge["target_id"])
     payload = {
         **_declaration_fields(declaration, "id", "type", "runtime_role", "capabilities", "name",
                               "module", "status", "subject", "scope", "confidence", "lifecycle", "claim"),
-        "relations": declaration.relations(),
+        "relations": relations,
         "fields": {
             key: value for key, value in declaration.fields.items()
-            if key not in {"evidence", "access_policy", "access"}
+            if key not in {"evidence", "access_policy", "access", "relations"}
+            and key not in RELATION_FIELDS
         },
     }
     if declaration.evidence:
@@ -601,13 +747,15 @@ def _decode_cursor(token: str, context: dict) -> int:
     if payload.get("request_hash") != context["request_hash"]:
         raise ResolvedCursorError("cursor_mismatch", "cursor belongs to another request")
     offset = payload.get("offset")
-    if not isinstance(offset, int) or offset < 0:
+    if type(offset) is not int or offset < 0:
         raise ResolvedCursorError("invalid_cursor", "cursor offset is invalid")
     return offset
 
 
 def _validated_bytes(value: int) -> int:
-    parsed = int(value)
+    if type(value) is not int:
+        raise ValueError("max_bytes must be an integer")
+    parsed = value
     if parsed < MIN_READ_MAX_BYTES or parsed > MAX_READ_MAX_BYTES:
         raise ValueError(
             f"max_bytes must be between {MIN_READ_MAX_BYTES} and "

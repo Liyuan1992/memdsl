@@ -272,8 +272,9 @@ evidence {
 ```
 
 Types with the `requires_evidence` capability fail lint when an active
-declaration lacks evidence. Candidate memories may remain unconfirmed, but
-query can expose them only under PROVISIONAL.
+declaration lacks evidence. Whenever supplied, including on a candidate,
+`evidence` must be a block with nonblank text in both `source` and `quote`.
+Scalar, list and dotted-key substitutes are invalid.
 
 ### 4.2 Scope
 
@@ -309,11 +310,18 @@ lifecycle {
 }
 ```
 
-Lifecycle statuses include `candidate`, `active`, `superseded`, `retracted`,
-and `archived`. For backward compatibility, top-level `status`, `as_of`, and
-`valid_until` still compile into the same lifecycle record.
+Declaration statuses are `candidate`, `active`, `superseded`, `retracted`,
+and `archived`. The block accepts the three fields above and `note`.
+Top-level `status`, `as_of`, and `valid_until` remain valid and must agree
+with any nested equivalents. Explicit fields take precedence over schema
+defaults. All dates must be real `YYYY-MM-DD` dates with `as_of` no later
+than `valid_until`. Temporal types also receive staleness diagnostics.
 
-Types with the `temporal` capability receive staleness diagnostics.
+Malformed lifecycle or evidence fields produce the runtime status `invalid`.
+Report mode excludes these declarations. Enforced views quarantine readable
+ones. Invalid schema defaults raise `SchemaError`. Conflicting repetitions of
+the same lifecycle, status, date or evidence key in a block, including
+`source` or `quote` inside evidence, raise `ParseError`.
 
 Lifecycle status is an authority boundary. Only `active` declarations may
 enter MUST, SHOULD, CONTEXT, MISSING, alias resolution, or deterministic
@@ -353,13 +361,13 @@ declaration is lifecycle `active`, the source identity and target resolve
 uniquely, and the edge is not part of an active `supersedes`/`revision_of`
 cycle. A full id must match exactly; a bare name resolves only when exactly one
 declaration has that name. Ambiguous, duplicate, dangling, wrongly prefixed,
-or cyclic targets have no authority effect. Cycle participants remain visible
-and lint reports `revision_cycle` instead of silently excluding every node.
+or cyclic targets have no authority effect. Lint reports `revision_cycle`.
+Report mode keeps otherwise eligible cycle participants visible.
 
-When multiple valid active declarations supersede one target, report mode does
-not choose a winner: all successors remain visible and lint reports
-`supersedes_fork`; the old target remains superseded. `conflicts_with` keeps
-both declarations visible under CONFLICT.
+When multiple active successors supersede one target, lint reports
+`supersedes_fork`. Report mode hides the old target and keeps each
+successor until another valid revision supersedes it. `revision_of` alone
+leaves the original in effect.
 
 ## 5. Extensible type system
 
@@ -484,8 +492,16 @@ declarations. Superseded, retracted, and archived memories do not surface by
 default. Candidate symbols cannot resolve aliases or make an active constraint
 applicable; relevance for active semantic layers is computed only from active
 hits.
-Every item carries its id, type, runtime role, capabilities, evidence,
-lifecycle, confidence, and access policy.
+
+CONFLICT requires both endpoints in the selected active layers. When review
+is needed, v1 and v2 packs can also include `review_hints` with full ids.
+Hints respect read access and confer no authority.
+
+| `code` | `id` | `related_ids` |
+| --- | --- | --- |
+| `conflict_outside_selection` | Selected declaration | Other current endpoints of an incoming or outgoing `conflicts_with` outside the selection |
+| `supersedes_fork` | Common target | Competing current successors reachable through readable revisions |
+| `inactive_dependency` | Selected declaration | Excluded or quarantined non-candidate `depends_on` targets |
 
 The stable JSON envelope remains `memdsl.evidence_pack.v1`. The `provisional`
 field introduced in 0.6 remains additive in 0.8; scored CONTEXT and
@@ -500,6 +516,13 @@ a deterministic inverted term index to select scoring candidates. The
 compatibility scorer, tie-break, authority lanes, active/provisional limits,
 global-constraint handling, and filter-hidden diagnostics remain unchanged.
 Retrieval backends may be replaced without changing EvidencePack semantics.
+
+MCP `memory_query` v1 and v2 measure `max_bytes` against compact UTF-8 JSON
+(1,024–1,048,576 bytes, default 16,384). A pack shortened for bytes sets
+`truncated=true`, `completeness="partial"` and `search_trace.truncated=true`.
+Evidence, v1 rendered text and optional hits may be omitted. If MUST rules,
+conflict endpoints and review hints cannot fit, the response returns
+`budget_limited` with `completeness="incomplete"` and no pack.
 
 ### 7.1 Retry guidance: search_trace
 
@@ -523,7 +546,7 @@ quarantined_matches         permission-safe quarantined matches (empty in report
 vocabulary_suggestions      bounded lexical corrections with source/reason
 retry_queries               deterministic safe retry queries
 dialect_candidate           optional non-writing proposal template
-truncated                   whether a trace sub-list or result limit truncated detail
+truncated                   whether trace, result or byte limits omitted detail
 ```
 
 When a filter hides a matching declaration, the pack also reports it under
@@ -663,12 +686,18 @@ strict mode:
 | Diagnostic class | Quarantine mode | Strict mode |
 | --- | --- | --- |
 | duplicate full id | block workspace View | block workspace View |
-| revision cycle | quarantine explicit cycle family | quarantine explicit cycle family |
-| supersedes fork | quarantine successors; restore old target | quarantine target + successors |
+| active revision cycle | quarantine active cycle members | quarantine active cycle members |
+| unresolved supersedes fork | quarantine direct successors | quarantine target and direct successors |
 | use collision/missing/wildcard, multiple module statements | quarantine source file | quarantine source file |
 | dangling/ambiguous/wrong-prefix/unknown relation | quarantine source declaration | quarantine source declaration |
-| invalid/ambiguous dialect, type, guard, access, date | quarantine source declaration | quarantine source declaration |
+| invalid/ambiguous dialect, type, guard, access, lifecycle, evidence | quarantine source declaration | quarantine source declaration |
 | stale/size/duplicate-content and other health warnings | report | report |
+
+Lint retains the full revision history. A cycle closed only by an inactive
+source has report-only scope. When all active supersession paths converge on
+one successor and every successor is readable, unexpired and otherwise safe,
+the enforced view reports `resolved_supersedes_fork` as information. Source
+lint still reports the historical `supersedes_fork`.
 
 Unknown error diagnostics fall back to declaration scope when they identify a
 declaration, otherwise source-file scope. Unknown warnings remain report-only.
@@ -722,6 +751,12 @@ constraint that is unauthorized, quarantined, or hidden by a workspace-blocking
 compiler error produces `needs_review`, never `allow`. The response does not
 disclose unauthorized ids or counts.
 
+An applicable, potentially active constraint with malformed lifecycle or
+evidence cannot execute. Legacy checks record an unknown and return
+`needs_review` unless another constraint blocks the candidate. When MCP
+`memory_check` returns `allow` with no evaluations, it also reports
+`coverage="no_constraints_evaluated"`. This grants no authorization.
+
 Supported guard fields:
 
 | Field | Meaning |
@@ -746,6 +781,12 @@ Universal diagnostics include:
 | `missing_required_field` | Type schema requires a missing field |
 | `unknown_type_field` | Strict type schema rejects a field |
 | `missing_evidence` | Active evidence-required memory lacks evidence |
+| `invalid_evidence` | Malformed evidence block or missing, blank or non-text source or quote |
+| `invalid_lifecycle` | Malformed lifecycle block or dotted lifecycle key |
+| `unknown_lifecycle_field` | Unrecognized nested lifecycle key |
+| `invalid_lifecycle_status` | Value outside the declaration status vocabulary |
+| `conflicting_lifecycle_field` | Top-level and nested values disagree |
+| `invalid_lifecycle_date` | Invalid date or inverted date range |
 | `unresolved_symbol` | Subject or relation target is unknown |
 | `ambiguous_relation_target` | A bare or duplicate relation target has multiple source occurrences |
 | `relation_target_kind_mismatch` | A full relation id uses the wrong type prefix; no suffix fallback occurs |
@@ -777,8 +818,7 @@ legacy/report default.
 Duplicate ids remain visible as source occurrences in collection surfaces, but
 single-declaration explain resolution fails with an ambiguous result instead
 of selecting the first file occurrence. MCP `status.v1` and `lint.v1` may add
-report-only View/diagnostic summaries; v1 map/query authority and payloads do
-not change.
+report-only View and diagnostic summaries.
 
 `memdsl lint --json` returns `memdsl.lint.v1`, or
 `memdsl.lint.explicit-edge.experimental.v1` with Edge counts when a workspace
@@ -876,6 +916,15 @@ rechecks the daily limit under the review lock. The automatic target must be a
 non-symlink `.mem` file inside the primary workspace root and outside
 `.memdsl`. Automatic approval never uses `force`.
 
+For manual approval, `review show --json` includes `review_fingerprint`
+(`null` if unavailable). Pass that digest to `review approve --expected-fingerprint`
+and use the same `--into` destination on both commands. The digest binds the
+proposal id and source, workspace inputs, destination path, resolved path and
+existing target text. Without the option, the CLI takes a fresh snapshot at
+approval time. Before a new write, the store rechecks under its lock. A
+mismatch returns `workspace_changed` and leaves the proposal pending, even
+with `--force`.
+
 Approval records the intended target and audit fields in the pending proposal,
 atomically replaces the target source, appends a decision, and writes final
 proposal state. A retry after source replacement locates the original marked
@@ -916,6 +965,16 @@ preserving source and audit history. Approval does not silently promote a
 candidate lifecycle status, so a candidate successor remains PROVISIONAL and
 has no supersede authority. A host may add Git integration, but core
 correctness does not depend on Git.
+
+New approval events record the declaration hash and resolved `supersedes` ids
+in `approved_source` when available. For a declaration inheriting the target
+module, `proposal_hash` records the submitted content and `content_hash` binds
+the written declaration in its module. Conflicting file-level module changes
+are refused. The digest distinguishes an approved
+correction (`revision_approved`) from a verified current correction
+(`revision_resolved`). The latter requires matching content, approved links
+and a single authoritative successor at the end of the chain. A false or
+unknown result keeps the flag in `revision_needed`.
 
 The supported top-level Python surface includes `ReviewStore`, `Proposal`,
 `ValidationResult`, `AuditLogError`, `ReviewPolicy`, `PolicyRule`,

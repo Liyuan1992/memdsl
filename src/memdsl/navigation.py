@@ -58,6 +58,7 @@ def build_memory_catalog(
     module: Optional[str] = None,
     types: Optional[Sequence[str]] = None,
     subject: Optional[str] = None,
+    scope: Optional[str] = None,
     statuses: Optional[Sequence[str]] = None,
     limit: int = CATALOG_DEFAULT_LIMIT,
     max_bytes: int = CATALOG_DEFAULT_MAX_BYTES,
@@ -77,6 +78,7 @@ def build_memory_catalog(
         module=module,
         types=types,
         subject=subject,
+        scope=scope,
         statuses=statuses,
         limit=limit,
         max_bytes=max_bytes,
@@ -93,6 +95,7 @@ def _build_memory_catalog(
     module: Optional[str],
     types: Optional[Sequence[str]],
     subject: Optional[str],
+    scope: Optional[str] = None,
     statuses: Optional[Sequence[str]],
     limit: int,
     max_bytes: int,
@@ -121,6 +124,8 @@ def _build_memory_catalog(
     if module_filter == "(none)":
         module_filter = ""
     subject_filter = _normalize_filter_value(subject, "subject", allow_none=True)
+    if scope is not None and _normalize_filter_value(scope, "scope", allow_none=False) != scope:
+        raise ValueError("scope must not contain outer whitespace")
     type_filter = _normalize_filter_values(types, "types")
     status_filter = _normalize_filter_values(statuses, "statuses")
 
@@ -130,7 +135,7 @@ def _build_memory_catalog(
         view = resolve_view(ensure_compiled(source))
     enforced = view.enforcement_active
     if view.blocked:
-        return _blocked_page(schema_version, view.envelope(include_diagnostics=False),
+        return _blocked_page(schema_version, view.envelope(include_diagnostics=False, include_quarantined=scope is None),
                              {"summary": view.public_counts(), "returned_items": 0,
                               "available_items": 0, "items": []},
                              surface="Catalog", max_bytes=byte_limit)
@@ -141,6 +146,7 @@ def _build_memory_catalog(
         if module_filter is None or (declaration.module or "") == module_filter
         if not type_filter or declaration.kind in type_filter
         if subject_filter is None or declaration.subject == subject_filter
+        if scope is None or declaration.scope == scope
         if not status_filter or declaration.status in status_filter
     )
 
@@ -157,6 +163,7 @@ def _build_memory_catalog(
         "module": module_filter,
         "types": list(type_filter),
         "subject": subject_filter,
+        **({"scope": scope} if scope is not None else {}),
         "statuses": list(status_filter),
     }
     request_hash = _digest_json({
@@ -181,18 +188,22 @@ def _build_memory_catalog(
 
     authoritative_count = sum(
         1 for declaration in filtered if id(declaration) in authoritative_objects)
+    quarantined = tuple(item for item in view.quarantined if scope is None or item.scope == scope)
     summary = {
         "modules_total": len(items),
         "declarations_matched": len(filtered),
         "declarations_authoritative": authoritative_count,
         "declarations_provisional": len(filtered) - authoritative_count,
-        "declarations_quarantined": len(view.quarantined),
+        "declarations_quarantined": len(quarantined),
         "totals": "exact",
     }
     if enforced:
-        summary["declarations_excluded"] = view.public_counts()["excluded"]
+        summary["declarations_excluded"] = (
+            view.public_counts()["excluded"] if scope is None else
+            sum(d.scope == scope and "unauthorized" not in view.reasons_for(d) for d in view.excluded))
     vocabulary = _catalog_vocabulary(filtered)
-    view_metadata = view.envelope(include_diagnostics=False) if enforced else view.metadata()
+    view_metadata = view.envelope(
+        include_diagnostics=False, include_quarantined=scope is None) if enforced else view.metadata()
     diagnostic_summary = (
         view.envelope(include_diagnostics=False, include_quarantined=False)["diagnostic_summary"]
         if enforced else view.diagnostic_summary()
@@ -240,7 +251,7 @@ def _build_memory_catalog(
             "next_actions": next_actions,
         }
         if enforced:
-            payload.update(view._quarantine_preview(view.quarantined))
+            payload.update(view._quarantine_preview(quarantined))
         if normalized_representation == "structured":
             payload["items"] = list(selected)
         else:

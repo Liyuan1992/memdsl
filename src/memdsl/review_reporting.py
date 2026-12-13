@@ -1,9 +1,8 @@
-"""Replayable review reporting built only from the append-only audit log.
+"""Replayable review reporting and optional current revision verification.
 
-The functions in this module deliberately do not accept a ``Workspace`` or a
-type registry.  Historical routing reports must keep their original meaning
-after schemas evolve, so all classification comes from the immutable
-``route.assessment.input_snapshot`` written at proposal time.
+Historical routing and statistics always use immutable assessment snapshots.
+Only the operational digest can additionally use a resolved view to verify
+that an approved correction is effective now.
 
 Callers are expected to obtain entries with
 ``ReviewStore.audit_entries(strict=True)``.  The replay functions are pure and
@@ -22,6 +21,7 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:  # pragma: no cover - imported only for static checking
     from memdsl.review import Proposal, ReviewStore
+    from memdsl.view import ResolvedView
 
 
 LEGACY_UNKNOWN = "legacy_unknown"
@@ -30,7 +30,7 @@ _SUMMARY_FIELDS = (
 )
 REVIEW_FIELDS = (*_SUMMARY_FIELDS, "post_review_reason")
 _REVISION_ACTION = (
-    "create a schema-valid declaration proposal whose supersedes relation targets the flagged declaration, "
+    "create a schema-valid active proposal whose supersedes relation targets the flagged declaration, "
     "then approve it manually"
 )
 POST_REVIEW_VERDICTS = frozenset({"confirm", "flag"})
@@ -165,6 +165,7 @@ def review_digest(
     entries: Sequence[Mapping[str, object]],
     *,
     since: Optional[str] = None,
+    view: Optional[ResolvedView] = None,
 ) -> dict:
     """Build an operational digest from strict audit entries.
 
@@ -173,18 +174,17 @@ def review_digest(
     events written in the same second as the cursor are not lost.  Operational
     backlog and unresolved attention are always listed, while ``new_since``
     and ``activity`` identify what changed after the cursor.
+
+    A decision in the ledger is distinct from a currently effective revision.
+    Without a view, ``revision_resolved`` is unknown (None) and flags stay in
+    attention. Bare targets require unique resolution by the compiler.
     """
 
     replay = _replay(entries)
     metadata = _metadata_from_replay(replay)
     cursor = _digest_cursor(replay["entries"], since)
 
-    approved_superseders: Dict[str, List[str]] = defaultdict(list)
-    for proposal_id, item in metadata.items():
-        if item["status"] != "approved":
-            continue
-        for target in item["supersedes"]:
-            approved_superseders[target].append(proposal_id)
+    revisions = _revision_index(metadata, replay["proposals"], view)
 
     sections = {name: [] for name in (
         "pending", "sampled_queue", "auto_approvals", "unaudited_auto_approvals",
@@ -204,18 +204,21 @@ def review_digest(
                 unaudited_item["next_action"] = "post-review confirm or flag"
                 sections["unaudited_auto_approvals"].append(unaudited_item)
         if item["post_review_verdict"] == "flag":
-            superseders = sorted(approved_superseders.get(
-                item["declaration_id"], []))
+            correction = revisions(item)
             flag_item = copy.deepcopy(base)
             flag_item.update({
                 "flag_reason": item["post_review_reason"],
                 "flagged_at": item["post_review_ts"],
-                "superseding_proposal_ids": superseders,
-                "revision_resolved": bool(superseders),
+                **correction,
             })
             sections["latest_flags"].append(flag_item)
-            if not superseders:
-                sections["revision_needed"].append({**copy.deepcopy(flag_item), "next_action": _REVISION_ACTION})
+            if not correction["revision_resolved"]:
+                action = _REVISION_ACTION
+                if correction["revision_approved"] is not False:
+                    action = ("verify the approved supersedes relation against the current workspace"
+                              if view is None else
+                              "check the approved supersedes chain for inactive, changed or competing revisions")
+                sections["revision_needed"].append({**copy.deepcopy(flag_item), "next_action": action})
 
     for items in sections.values():
         _sort_digest_items(items)
@@ -252,6 +255,7 @@ def review_digest(
     counts.update(attention=len(attention), events_since=len(activity))
     return {
         "schema_version": "memdsl.review.digest.v1",
+        "revision_view_id": view.view_id if view is not None else None,
         "since": cursor["since"],
         "cursor_source": cursor["source"],
         "through": through,
@@ -260,6 +264,89 @@ def review_digest(
         "attention": attention,
         "activity": activity,
     }
+
+
+def _revision_index(metadata, proposals, view):
+    """Index approved references once, preserving unknown bare targets."""
+    compiled = view.compiled if view is not None else None
+    if view is not None and compiled is None:
+        raise ValueError("revision verification requires a bound ResolvedView")
+    approvals = defaultdict(lambda: defaultdict(set))
+    bindings = {}
+    unresolved_names = set()
+    for pid, item in metadata.items():
+        if item["status"] != "approved":
+            continue
+        decision = proposals[pid]["decision"]
+        source = _nested_mapping(decision, "approved_source")
+        # Older decisions only recorded raw references in their route.
+        targets = _string_list(source.get("supersedes")) if source else item["supersedes"]
+        declaration_id = decision.get("declaration", item["declaration_id"])
+        digest = source.get("content_hash", item["content_hash"])
+        # A routed proposal may inherit its destination's module. Only a
+        # decision binding both digests can attest to that transformation.
+        if item["content_hash"] and source.get("proposal_hash", digest) != item["content_hash"]:
+            digest = ""
+        binding = bindings[pid] = (declaration_id, digest)
+        for target in targets:
+            if ":" not in target:
+                resolved = compiled.resolve_reference(target).target_id if compiled else None
+                if not resolved:
+                    unresolved_names.add(target)
+                    continue
+                target = resolved
+            approvals[target][binding].add(pid)
+
+    def correction(flag):
+        target = flag["declaration_id"]
+        approved = sorted(pid for group in approvals[target].values() for pid in group)
+        ambiguous = target.partition(":")[2] in unresolved_names
+        effective = []
+        binding = bindings.get(flag["proposal_id"])
+        if approved and compiled and not view.blocked and binding and binding[0] == target:
+            effective = _effective_corrections(target, binding[1], view, approvals)
+        return {
+            "superseding_proposal_ids": approved,
+            "revision_approved": None if ambiguous and not approved else bool(approved),
+            "effective_superseding_proposal_ids": effective,
+            "revision_resolved": bool(effective) if view is not None else None,
+        }
+
+    return correction
+
+
+def _effective_corrections(start, approved_hash, view, approvals):
+    """Require one current head and verified approval of every link to it."""
+    from itertools import chain
+    from memdsl.compiler import _supersession_walk
+    from memdsl.policy import declaration_content_hash
+
+    compiled = view.compiled
+    original = compiled.resolved_by_id.get(start)
+    if (start not in compiled._successors or original is None
+            or declaration_content_hash(original) != approved_hash):
+        return []
+
+    direct = set()
+    heads = 0
+    root = (start, compiled._successors[start])
+    for target, successors in chain([root], _supersession_walk(compiled, start)):
+        item = compiled.resolved_by_id[target]
+        if not successors:
+            if view.lane_for(item) != "authoritative" or heads:
+                return []
+            heads += 1
+            continue
+        if view.lane_for(item) != "excluded" or set(view.reasons_for(item)) - {"superseded"}:
+            return []
+        for source in successors:
+            digest = declaration_content_hash(compiled.resolved_by_id[source])
+            matched = approvals[target].get((source, digest))
+            if not matched:
+                return []
+            if target == start:
+                direct.update(matched)
+    return sorted(direct) if heads else []
 
 
 def record_post_review(

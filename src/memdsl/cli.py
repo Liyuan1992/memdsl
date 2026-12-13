@@ -9,6 +9,8 @@
     memdsl explain PATH... ID        show one declaration with relations
     memdsl review <action> PATH...   governed review routing and queue
     memdsl eval compliance PATH...   run constraint-compliance cases
+    memdsl eval retrieval PATH...    run layered retrieval cases
+    memdsl audit PATH...             inspect coverage and dependent records
 """
 
 from __future__ import annotations
@@ -61,7 +63,9 @@ from memdsl.query import (
     render_memory_map_text,
 )
 from memdsl.policy import POLICY_FILENAME, PolicyError, ReviewPolicy, load_policy
-from memdsl.review import AuditLogError, Proposal, ReviewStore, _atomic_output, staging_dir_for
+from memdsl.review import (
+    AuditLogError, Proposal, ReviewStore, _atomic_output, review_fingerprint, staging_dir_for,
+)
 from memdsl.review_reporting import (
     REVIEW_FIELDS as _REVIEW_FIELDS,
     proposal_summary,
@@ -73,6 +77,7 @@ from memdsl.review_reporting import (
 from memdsl.schema import SchemaError
 from memdsl.serving import (
     DEFAULT_READ_MAX_BYTES,
+    _validated_bytes,
     build_resolved_check,
     build_resolved_explain,
     build_resolved_query,
@@ -106,6 +111,22 @@ def _json_text(payload: object) -> str:
 def _failure(message: str, code: int = 1) -> int:
     print(message, file=sys.stderr)
     return code
+
+
+def _legacy_output(args, text, verdict=None):
+    """Preserve v1 text/JSON by default. An explicit limit never splits a rule."""
+    if args.explicit_budget and len(text.encode("utf-8")) > args.max_bytes:
+        if args.json:
+            text = json.dumps(json.loads(text), ensure_ascii=False, separators=(",", ":"))
+        if len(text.encode("utf-8")) > args.max_bytes:
+            result = {"ok": False, "status": "budget_limited", "truncated": True}
+            if verdict is not None:
+                result["verdict"] = "block" if verdict == "block" else "needs_review"
+            print(_json_text(result) if args.json else
+                  result.get("verdict", "budget_limited") + " - increase --max-bytes")
+            return _VERDICT_EXIT.get(result.get("verdict"), 1)
+    print(text)
+    return _VERDICT_EXIT.get(verdict, 0)
 
 
 def _request_error(args, status, detail, message, *, error=None, schema=None, code=1):
@@ -209,6 +230,8 @@ def main(argv: List[str] = None) -> int:
                         help="exit non-zero on warnings too")
 
     p_map = command(sub, "map", "compact per-module index of a workspace")
+    p_audit = command(sub, "audit", "summarize lifecycle, evidence and dependency coverage")
+    p_audit.add_argument("--scope", help="count declarations in one exact scope")
 
     p_catalog = command(sub, "catalog", "bounded module/type/subject/status navigation")
     p_catalog.add_argument("--module", help="restrict to one module")
@@ -216,6 +239,7 @@ def main(argv: List[str] = None) -> int:
         "--type", action="append", dest="types",
         help="restrict to a memory type (repeatable)")
     p_catalog.add_argument("--subject", help="restrict to a subject symbol")
+    p_catalog.add_argument("--scope", help="exact declaration scope")
     p_catalog.add_argument(
         "--status", action="append", dest="statuses",
         help="restrict to a lifecycle status (repeatable)")
@@ -232,8 +256,9 @@ def main(argv: List[str] = None) -> int:
     p_query.add_argument("--type", "--kind", action="append", dest="kinds",
                          help="restrict to memory type (repeatable; --kind is deprecated)")
     p_query.add_argument("--subject", help="restrict to a subject symbol")
+    p_query.add_argument("--scope", help="exact scope for ordinary hits, retaining applicable constraints")
     p_query.add_argument("--limit", type=int, default=8)
-    p_query.add_argument("--max-bytes", type=int, default=DEFAULT_READ_MAX_BYTES)
+    p_query.add_argument("--max-bytes", type=int)
 
     p_candidates = command(sub, "candidates", "suggest active memories for host review")
     p_candidates.add_argument("-q", "--query", required=True, help="task text")
@@ -274,7 +299,9 @@ def main(argv: List[str] = None) -> int:
 
     p_explain = command(sub, "explain", "show one declaration")
     p_explain.add_argument("id", help="declaration id (type:name or name)")
-    p_explain.add_argument("--max-bytes", type=int, default=DEFAULT_READ_MAX_BYTES)
+    p_explain.add_argument("--impact", action="store_true",
+                           help="show current successors, conflicts and downstream dependencies")
+    p_explain.add_argument("--max-bytes", type=int)
 
     p_types = command(sub, "types", "list loaded standard and domain memory types")
 
@@ -322,7 +349,7 @@ def main(argv: List[str] = None) -> int:
                          dest="exceptions",
                          help="assert an allowed exception (repeatable)")
     json_option(p_check)
-    p_check.add_argument("--max-bytes", type=int, default=DEFAULT_READ_MAX_BYTES)
+    p_check.add_argument("--max-bytes", type=int)
     p_check.add_argument("--intent-catalog", metavar="FILE",
                          help="opt in to rule applicability using a host-authored JSON catalog")
     p_check.add_argument("--intent-context", metavar="FILE",
@@ -338,6 +365,7 @@ def main(argv: List[str] = None) -> int:
 
     r_show = command(rsub, "show", "show one proposal with its source", staged)
     r_show.add_argument("id", help="proposal id")
+    r_show.add_argument("--into", help="target .mem file for the review fingerprint")
 
     r_approve = command(rsub, "approve", "approve a proposal and merge it into a .mem file", staged)
     r_approve.add_argument("id", help="proposal id")
@@ -345,6 +373,8 @@ def main(argv: List[str] = None) -> int:
                            help="target .mem file (default: <workspace>/approved.mem)")
     r_approve.add_argument("--force", action="store_true",
                            help="merge even if re-validation reports errors")
+    r_approve.add_argument("--expected-fingerprint",
+                           help="require the review_fingerprint printed by review show")
 
     r_reject = command(rsub, "reject", "reject a proposal", staged)
     r_reject.add_argument("id", help="proposal id")
@@ -369,18 +399,42 @@ def main(argv: List[str] = None) -> int:
     r_audit.add_argument("--reason", default="", help="human review reason")
 
     esub = subgroup(sub, "eval", "run reproducible evaluation suites", "eval_kind")
+    e_retrieval = command(esub, "retrieval", "check layered retrieval with a JSONL suite")
+    e_retrieval.add_argument("--cases", required=True, help="JSONL retrieval case file")
     e_compliance = command(esub, "compliance", "run constraint-compliance benchmark cases")
     e_compliance.add_argument("--cases", required=True,
                               help="JSONL compliance case file")
 
-    for reader in (p_lint, p_map, p_query, p_explain, p_types, r_list, r_show,
+    for reader in (p_lint, p_audit, p_map, p_query, p_explain, p_types, r_list, r_show, e_retrieval,
                    rp_show, r_digest, r_stats, r_audit, e_compliance):
         json_option(reader)
 
     args = parser.parse_args(argv)
+    if args.command in {"query", "explain", "check"}:
+        args.explicit_budget = args.max_bytes is not None
+        try:
+            args.max_bytes = _validated_bytes(args.max_bytes if args.explicit_budget else DEFAULT_READ_MAX_BYTES)
+        except ValueError as exc:
+            return _failure(f"invalid {args.command} request: {exc}", 2)
     if args.command == "review":
         return _review(args)
     ws = _load(args.paths)
+
+    if args.command == "audit":
+        from memdsl.audit import audit_workspace
+        try:
+            report = audit_workspace(compile_workspace(ws, paths=args.paths), scope=args.scope)
+        except ValueError as exc:
+            return _request_error(args, "invalid", exc, str(exc), schema="memdsl.audit.v1", code=2)
+        if args.json:
+            print(_json_text(report))
+        elif not report["ok"]:
+            print(report["status"])
+        else:
+            print(f'{report["records"]} records, {report["distinct_scopes"]} current scopes')
+            for field in ("lanes", "coverage", "links_from_active", "review"):
+                print(field, " ".join(f"{name}={n}" for name, n in report[field].items()))
+        return 0 if report["ok"] else 1
 
     if args.command == "lint":
         diags = lint(ws)
@@ -485,10 +539,12 @@ def main(argv: List[str] = None) -> int:
         if ws.enforcement_mode in {"quarantine", "strict"}:
             view = resolve_view(compile_workspace(ws, paths=args.paths))
             return _resolved("query", build_resolved_query, view, args.query,
-                             **_options(args, "kinds", "subject", "limit", "max_bytes"))
-        pack = build_evidence_pack(ws, args.query, **_options(args, "kinds", "subject", "limit"))
-        print(pack.render_json() if args.json else pack.render_text())
-        return 0
+                             **_options(args, "kinds", "subject", "scope", "limit", "max_bytes"))
+        try:
+            pack = build_evidence_pack(ws, args.query, **_options(args, "kinds", "subject", "scope", "limit"))
+        except ValueError as exc:
+            return _failure(f"invalid query request: {exc}", 2)
+        return _legacy_output(args, pack.render_json() if args.json else pack.render_text())
 
     if args.command == "edge":
         compiled = compile_workspace(ws, paths=args.paths)
@@ -575,12 +631,14 @@ def main(argv: List[str] = None) -> int:
     if args.command == "explain":
         compiled = compile_workspace(ws, paths=args.paths)
         view = resolve_view(compiled)
+        if args.impact:
+            from memdsl.audit import declaration_impact
+            return _resolved("impact", declaration_impact, view, args.id, max_bytes=args.max_bytes)
         if view.enforcement_active:
             return _resolved("explain", build_resolved_explain, view, args.id, max_bytes=args.max_bytes)
         rendered = explain(compiled, args.id)
-        print(_json_text({"schema_version": "memdsl.explain.v1", "rendered_text": rendered})
-              if args.json else rendered)
-        return 0
+        return _legacy_output(args, _json_text(
+            {"schema_version": "memdsl.explain.v1", "rendered_text": rendered}) if args.json else rendered)
 
     if args.command == "types":
         items = [descriptor.as_dict() for descriptor in ws.registry.descriptors()]
@@ -614,6 +672,11 @@ def main(argv: List[str] = None) -> int:
         return 0
 
     if args.command == "check":
+        from memdsl.view import _validate_scope
+        try:
+            _validate_scope(args.scope)
+        except ValueError as exc:
+            return _failure(f"invalid check request: {exc}", 2)
         candidate_text = args.candidate
         if args.candidate_file:
             try:
@@ -632,8 +695,23 @@ def main(argv: List[str] = None) -> int:
             return _resolved("check", build_resolved_check, view, args.task, candidate_text,
                              max_bytes=args.max_bytes, **criteria)
         pack = check_compliance(compiled, args.task, candidate_text, **criteria)
-        print(pack.render_json() if args.json else pack.render_text())
-        return _VERDICT_EXIT[pack.verdict]
+        return _legacy_output(args, pack.render_json() if args.json else pack.render_text(), pack.verdict)
+
+    if args.command == "eval" and args.eval_kind == "retrieval":
+        from memdsl.retrieval_eval import evaluate_retrieval
+        try:
+            report = evaluate_retrieval(ws, args.cases)
+        except (OSError, ValueError) as exc:
+            return _request_error(args, "invalid", exc, str(exc),
+                                  schema="memdsl.retrieval_eval.v1", code=2)
+        if args.json:
+            print(_json_text(report))
+        else:
+            print(f'{report["passed"]}/{report["total"]} retrieval cases passed')
+            for row in report["cases"]:
+                if not row["passed"]:
+                    print(_json_text(row))
+        return 0 if report["ok"] else 1
 
     if args.command == "eval" and args.eval_kind == "compliance":
         try:
@@ -650,7 +728,6 @@ def main(argv: List[str] = None) -> int:
 
 def _check_with_intent(args, view, candidate_text: str) -> int:
     from memdsl.applicability import TaskIntent, check_applicability, replay_intent
-    from memdsl.serving import _validated_bytes
 
     try:
         if not args.intent_catalog:
@@ -694,7 +771,7 @@ def _navigation_page(args, source) -> tuple:
             "structured" if args.json else "text")
         payload = build_memory_catalog(
             source, representation=representation,
-            **_options(args, "module", "types", "subject", "statuses", "limit", "max_bytes", "cursor", "order"),
+            **_options(args, "module", "types", "subject", "scope", "statuses", "limit", "max_bytes", "cursor", "order"),
         )
         return payload, representation
 
@@ -775,8 +852,14 @@ def _review(args: argparse.Namespace) -> int:
 
     if args.action in ("digest", "stats"):
         digest = args.action == "digest"
+        view = None
+        if digest and any(e["action"] == "post_review" and e["verdict"] == "flag" for e in entries):
+            try:
+                view = resolve_view(Workspace.load(args.paths))
+            except (OSError, ParseError, ValueError) as exc:
+                print(f"cannot verify revisions against the workspace: {exc}", file=sys.stderr)
         try:
-            report = review_digest(entries, since=args.since) if digest else review_stats(entries)
+            report = review_digest(entries, since=args.since, view=view) if digest else review_stats(entries)
         except (TypeError, ValueError) as exc:
             what = "build digest" if digest else "replay review stats"
             return _failure(f"cannot {what}: {exc}")
@@ -849,12 +932,19 @@ def _review(args: argparse.Namespace) -> int:
     if args.action == "show":
         p = proposal
         review = metadata.get(p.id, {})
+        try:
+            fingerprint = review_fingerprint(args.paths, p, _merge_target(args, "approved.mem"))
+        except (OSError, ValueError) as exc:
+            # Keep the original staged source inspectable when inputs are broken.
+            fingerprint = None
+            print(f"cannot fingerprint review: {exc}", file=sys.stderr)
         if args.json:
             print(_json_text({
                 "schema_version": "memdsl.review.show.v1",
                 "ok": True,
                 "status": "ok",
                 "proposal": _review_summary(p, review),
+                "review_fingerprint": fingerprint,
                 "source": p.source,
             }))
             return 0
@@ -864,12 +954,31 @@ def _review(args: argparse.Namespace) -> int:
         for key in _REVIEW_FIELDS:
             if review.get(key):
                 print(f"{key}: {review[key]}")
+        if fingerprint:
+            print(f"review_fingerprint: {fingerprint}")
         print("\n" + p.source.rstrip())
         return 0
 
     if args.action == "approve":
-        ws = _load(args.paths)
-        result = store.approve(args.id, ws, _merge_target(args, "approved.mem"), force=args.force)
+        proposal = store.get(args.id)
+        if proposal is None:
+            return _failure("approve failed: not_found")
+        target = _merge_target(args, "approved.mem")
+        try:
+            # Take the default snapshot before loading: a concurrent approval
+            # can finish between parsing the source and acquiring the lock.
+            fingerprint = args.expected_fingerprint
+            if fingerprint is None:
+                fingerprint = review_fingerprint(args.paths, proposal, target)
+            elif not fingerprint:
+                return _failure("approve failed: empty review fingerprint")
+            ws = _load(args.paths)
+            result = store.approve(
+                args.id, ws, target, force=args.force, workspace_paths=args.paths,
+                expected_review_fingerprint=fingerprint,
+            )
+        except (OSError, ValueError) as exc:
+            return _failure(f"approve failed: {exc}")
         if not result["ok"]:
             return _invalid_write("approve", result, result["status"], include_hint=True)
         print(f"approved {result['proposal_id']}: {result['declaration_id']} "

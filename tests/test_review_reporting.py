@@ -307,14 +307,17 @@ def test_digest_uses_latest_digest_cursor_and_keeps_unresolved_attention():
     assert {item["proposal_id"] for item in digest["latest_flags"]} == {
         "p-resolved", "p-unresolved"}
     assert [item["proposal_id"]
-            for item in digest["revision_needed"]] == ["p-unresolved"]
+            for item in digest["revision_needed"]] == ["p-resolved", "p-unresolved"]
     resolved = next(
         item for item in digest["latest_flags"]
         if item["proposal_id"] == "p-resolved")
-    assert resolved["revision_resolved"] is True
+    # Audit-only replay can prove an approval, never its current effect.
+    assert resolved["revision_approved"] is True
+    assert resolved["revision_resolved"] is None
     assert resolved["superseding_proposal_ids"] == ["p-revision"]
     assert [(item["priority"], item["proposal_id"])
             for item in digest["attention"]] == [
+        (1, "p-resolved"),
         (1, "p-unresolved"),
         (2, "p-old"),
         (3, "p-sampled"),
