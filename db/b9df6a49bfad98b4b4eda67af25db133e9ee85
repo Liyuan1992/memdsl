@@ -1,0 +1,50 @@
+tests/test_history_properties_tooling.py
+  s_ec6e561f42a92a::t_031f3ea1958b68 153,155
+tests/test_release_candidate.py
+  s_ec6e561f42a92a::t_031f3ea1958b68 32-38
+  s_ec6e561f42a92a::t_f5b5fdcde027cf 1,14-15
+.github/workflows/ci.yml
+  s_ec6e561f42a92a::t_5562b9b82795ab 8
+CHANGELOG.md
+  s_ec6e561f42a92a::t_aab50d021bc0d5 5-9
+CITATION.cff
+  s_ec6e561f42a92a::t_f06c6c0f6bc7a5 8-9
+README.md
+  s_ec6e561f42a92a::t_90551f7a6cce4f 11,47-51,719,755-757
+docs/DEEPSEEK_HARNESS.md
+  s_ec6e561f42a92a::t_6cdd78ea50db88 11
+docs/DOCUMENTATION_INDEX.md
+  s_ec6e561f42a92a::t_70904620eb61b1 14-15
+docs/PUBLIC_API.md
+  s_ec6e561f42a92a::t_5784f6af5b15cb 3-5
+docs/SPEC.md
+  s_ec6e561f42a92a::t_0a05bc2ab77092 4-5
+docs/UPGRADING.md
+  s_ec6e561f42a92a::t_dc80f92924af56 1-19
+mcpb/manifest.json
+  s_ec6e561f42a92a::t_82b90dc5f84a5c 5
+mcpb/pyproject.toml
+  s_ec6e561f42a92a::t_8b2dbb0b027fa1 3,5
+pyproject.toml
+  s_ec6e561f42a92a::t_2d647eb4df3832 10
+server.json
+  s_ec6e561f42a92a::t_e2f373be634a25 11,16-18
+src/memdsl/__init__.py
+  s_ec6e561f42a92a::t_6c95eef384af76 110
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "dbb9df6a49bfad98b4b4eda67af25db133e9ee85",
+  "prompts": {},
+  "sessions": {
+    "s_ec6e561f42a92a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26d6b-276e-76e1-9c39-04ed75e87665",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "liyuan199289 <liyuan199289@gmail.com>"
+    }
+  }
+}
