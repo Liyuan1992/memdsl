@@ -1,6 +1,6 @@
 [project]
 name = "memdsl-mcpb"
-version = "0.9.2"
+version = "0.10.0"
 requires-python = ">=3.10"
-dependencies = ["memdsl[mcp]==0.9.2"]
+dependencies = ["memdsl[mcp]==0.10.0"]
 

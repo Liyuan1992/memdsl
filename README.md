@@ -8,7 +8,7 @@
 
 **Agent memory as source code the agent reads itself.**
 
-### Check a workspace before using it (development version)
+### Check a workspace before using it (0.10.0)
 
 ```bash
 memdsl audit examples/retrieval --json
@@ -44,12 +44,11 @@ query/search trace, report diagnostics, public rebuildable `CompiledWorkspace`
 opt-in v2 read schemas. Map v1 remains supported throughout the 0.8 line and
 will not be reconsidered for removal before 1.0.
 
-The software release is `0.9.2`, anchored by tag `v0.9.2`. It adds official
-MCP Registry metadata and a UV-based MCPB installer for the default-read-only
-`memdsl-mcp` server. Parser, schema, review, query, authority, and MCP tool
-contracts are unchanged from 0.9.1. Neither patch nor package-level release
-promotes the opt-in Edge surface to stable or makes automatic Edge generation
-authoritative.
+The current release is `0.10.0` (tag `v0.10.0`). It adds scoped retrieval,
+impact inspection, workspace audits, offline evaluation and private draft
+branches. Manual approvals can be bound to a reviewed fingerprint. The MCPB
+installer starts with read-only scopes. Explicit Edges remain opt-in and
+experimental. See [upgrading](docs/UPGRADING.md) for validation changes.
 
 The real-world rollout quality of `quarantine`/`strict`, dialect-candidate
 learning, and host-attested principal integration is still experimental and
@@ -717,7 +716,7 @@ Code: [MIT](LICENSE). Specification ([docs/SPEC.md](docs/SPEC.md)): CC-BY-4.0.
 
 ## 中文
 
-### 开发版本中的全库检查与回归测试
+### 0.10.0 的全库检查与回归测试
 
 在源码目录运行以下命令。示例使用虚构的展馆、航运和能源项目。
 
@@ -753,10 +752,9 @@ exact `use`、通用 `dialect_mapping` capability、`ViewContext`/`ResolvedView`
 显式 opt-in 的 v2 read schemas。Map v1 在整个 0.8 line 继续保留，不早于 1.0
 才重新评估删除。
 
-正式软件版本为 `0.9.2`，由 tag `v0.9.2` 锚定。它增加官方 MCP Registry 元数据
-和用于安装默认只读 `memdsl-mcp` 服务的 UV MCPB 包；parser、schema、review、
-query、authority 与 MCP tool 合同均与 0.9.1 相同。无论 patch 还是软件版本发布，
-都不会把 opt-in Edge 提升为 stable，也不会让自动 Edge 生成获得 authority。
+当前版本为 `0.10.0`（`v0.10.0`）。本版增加范围检索、影响分析、工作区审计、
+离线评估和私有草稿分支。人工审批可以绑定核对过的指纹。MCPB 安装包默认只读，
+显式 Edge 仍需主动启用，处于实验阶段。字段校验变化见[升级说明](docs/UPGRADING.md)。
 
 `quarantine`/`strict` 的真实 rollout 质量、dialect candidate 学习闭环和宿主证明
 principal 的集成仍是 experimental/opt-in；但 authorization-before-aggregation、

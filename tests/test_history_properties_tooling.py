@@ -150,8 +150,9 @@ def test_required_document_members_are_complete():
     release = runpy.run_path(str(ROOT / "scripts" / "release_checks.py"))
     check = release["_missing_release_doc_members"]
     required = release["REQUIRED_RELEASE_DOC_MEMBER_SUFFIXES"]
+    version = release["_read_declared_version"](ROOT / "pyproject.toml")
     for missing in required:
-        for prefix in ("memdsl-0.9.2/", "memdsl.data/data/share/doc/memdsl/"):
+        for prefix in (f"memdsl-{version}/", "memdsl.data/data/share/doc/memdsl/"):
             entries = [(prefix + name, b"") for name in sorted(required - {missing})]
             assert check(entries) == [missing]
             assert check([(prefix + missing, b""), *entries]) == []

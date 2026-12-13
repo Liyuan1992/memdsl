@@ -1,4 +1,22 @@
-# Upgrading to memdsl 0.9.2
+# Upgrading to memdsl 0.10.0
+
+## 0.9.2 to 0.10.0
+
+1. Keep the source workspace and its review history together. Check a copy
+   with `memdsl lint WORKSPACE` and `memdsl audit WORKSPACE --json`. Correct
+   malformed lifecycle or evidence fields and contradictory repeated values
+   before relying on a read. Python reads now honor opted-in enforcement.
+2. Reconnect MCP clients to discover `scope` on catalog, query and list, and
+   `impact` on explain. Keep the same filters for a continuation. Start a
+   fresh traversal if the cursor is stale. Handle partial or unavailable
+   results explicitly.
+3. Review a pending change with `memdsl review show WORKSPACE ID --json`.
+   Pass its `review_fingerprint` to `review approve` using
+   `--expected-fingerprint`. If the source or approval destination changes,
+   examine the proposal again before approving.
+4. Drafts are optional. Keep their private SQLite database outside the source
+   tree. Merging a branch changes draft history only. Staging a merged draft
+   sends proposals through the existing review gate.
 
 ## 0.9.1 to 0.9.2
 

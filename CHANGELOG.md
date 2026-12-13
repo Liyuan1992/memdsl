@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.10.0 - 2026-12-13
+
+- Add private draft branches with three-way merge, explicit conflict resolution,
+  rebase and a bridge to the existing proposal queue. Drafts require review
+  before they can affect the authoritative workspace.
 - Add scoped Catalog, query and list reads, workspace audit, downstream
   impact inspection and an offline retrieval suite. Bind list continuations
   to their filters and source. Bound legacy MCP list, check and explain.

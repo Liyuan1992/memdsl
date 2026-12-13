@@ -107,7 +107,7 @@ from memdsl.view import (
 from memdsl.audit import audit_workspace, declaration_impact
 from memdsl.retrieval_eval import evaluate_retrieval
 
-__version__ = "0.9.2"
+__version__ = "0.10.0"
 
 __all__ = [
     "audit_workspace",

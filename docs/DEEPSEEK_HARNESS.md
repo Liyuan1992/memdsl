@@ -8,7 +8,7 @@ server-qualified namespace.
 ## Install
 
 ```powershell
-python -m pip install "memdsl[mcp]==0.9.2"
+python -m pip install "memdsl[mcp]==0.10.0"
 ```
 
 memdsl supports the MCP Python SDK 1.x and 2.x server class names. The core

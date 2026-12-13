@@ -1,4 +1,4 @@
-"""0.9.2 release metadata and inherited release-gate assertions."""
+"""0.10.0 release metadata and inherited release-gate assertions."""
 
 from pathlib import Path
 import importlib.util
@@ -11,8 +11,8 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = "0.9.2"
-EXPECTED_RELEASE_DATE = "2026-09-03"
+EXPECTED_VERSION = "0.10.0"
+EXPECTED_RELEASE_DATE = "2026-12-13"
 PUBLISHED_RECEIPT_VERSION = "0.9.0"
 EXPECTED_HATCHLING = "1.31.0"
 PY39_HATCHLING = "1.27.0"
@@ -29,6 +29,13 @@ def test_registry_and_mcpb_metadata_are_consistent_and_read_only() -> None:
     package = registry["packages"][0]
     assert package["registryType"] == "mcpb"
     assert package["version"] == EXPECTED_VERSION
+    assert package["identifier"] == (
+        "https://github.com/Liyuan1992/memdsl/releases/download/"
+        f"v{EXPECTED_VERSION}/memdsl-{EXPECTED_VERSION}.mcpb"
+    )
+    bundle_project = (ROOT / "mcpb" / "pyproject.toml").read_text(encoding="utf-8")
+    assert f'version = "{EXPECTED_VERSION}"' in bundle_project.splitlines()
+    assert f'"memdsl[mcp]=={EXPECTED_VERSION}"' in bundle_project
     assert re.fullmatch(r"[0-9a-f]{64}", package["fileSha256"])
     args = manifest["server"]["mcp_config"]["args"]
     scopes = args[args.index("--scopes") + 1].split(",")
