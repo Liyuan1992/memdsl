@@ -7,6 +7,8 @@
 - Add `memdsl review verify` for read-only proposal and audit reconciliation.
   Report timestamp differences separately. Preserve Unicode line separators
   inside declaration text and reject ambiguous terminal decisions.
+- On Windows, retry a temporarily blocked file replacement for a bounded
+  interval. Stop if either entry has changed. Never replay a review action.
 - Add optional in-memory audit and proposal indexes, recovery bindings,
   immutable JSON receipts, checked ledger offsets and commit validation.
 - Expose exact claim groups, retired claims, projection coverage and a

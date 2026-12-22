@@ -2136,6 +2136,40 @@ def _atomic_write(path: str, text: str) -> None:
         handle.write(text)
 
 
+def _replace_windows(source: str, destination: str) -> None:
+    """Retry only a denied rename while both filesystem entries are unchanged.
+
+    A short-lived reader without delete sharing can temporarily block a
+    replacement. Never repeat validation, a write, an audit event or approval.
+    The caller retains its ordinary transaction lock.
+    """
+    def entry(path):
+        try:
+            value = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        return (value.st_dev, value.st_ino, value.st_mode, value.st_size,
+                value.st_mtime_ns, value.st_ctime_ns)
+
+    staged, prior = entry(source), entry(destination)
+    if staged is None:
+        raise FileNotFoundError(source)
+    delays = iter((0.01, 0.025, 0.05, 0.1, 0.2))
+    while True:
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32, 33):
+                raise
+            delay = next(delays, None)
+            if delay is None:
+                raise
+            time.sleep(delay)
+            if entry(source) != staged or entry(destination) != prior:
+                raise
+
+
 @contextmanager
 def _atomic_output(path: str, **temporary_options):
     """Flush and replace only after the caller has written the complete new file."""
@@ -2147,7 +2181,10 @@ def _atomic_output(path: str, **temporary_options):
             yield handle
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp_path, path)
+        if os.name == "nt":
+            _replace_windows(temp_path, path)
+        else:
+            os.replace(temp_path, path)
     finally:
         if os.path.exists(temp_path):
             os.unlink(temp_path)

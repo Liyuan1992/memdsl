@@ -80,6 +80,67 @@ def test_parallel_inputs_preserve_order_context_and_wait_for_peers(tmp_path):
         state.reset(token)
 
 
+@pytest.mark.parametrize("mode", ["transient", "denied", "changed", "disappeared", "unrelated"])
+def test_windows_delayed_replace_retries_only_an_unchanged_rename(tmp_path, monkeypatch, mode):
+    from memdsl import review
+
+    source = tmp_path / "staged"
+    destination = tmp_path / "destination"
+    source.write_bytes(b"next")
+    destination.write_bytes(b"old")
+    attempts = []
+    replace = os.replace
+
+    def blocked(src, dst):
+        attempts.append(1)
+        if mode == "transient" and len(attempts) == 3:
+            return replace(src, dst)
+        if mode == "changed":
+            destination.write_bytes(b"independent")
+        if mode == "disappeared":
+            source.unlink()
+        error = PermissionError("blocked")
+        error.winerror = 1 if mode == "unrelated" else 5
+        raise error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(review.time, "sleep", lambda delay: None)
+        patch.setattr(review.os, "replace", blocked)
+        if mode == "transient":
+            review._replace_windows(str(source), str(destination))
+            assert len(attempts) == 3 and destination.read_bytes() == b"next"
+        else:
+            with pytest.raises(PermissionError, match="blocked"):
+                review._replace_windows(str(source), str(destination))
+            assert len(attempts) == (6 if mode == "denied" else 1)
+            assert destination.read_bytes() == (b"independent" if mode == "changed" else b"old")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows file sharing")
+def test_live_windows_reader_can_release_before_the_next_replace(tmp_path, monkeypatch):
+    from memdsl import review
+
+    path = tmp_path / "proposal"
+    path.write_text("before", encoding="utf8")
+    original = os.replace
+    attempts = []
+    with path.open("rb") as handle:
+        def replace(src, dst):
+            attempts.append(1)
+            try:
+                return original(src, dst)
+            except PermissionError:
+                if not handle.closed:
+                    assert handle.read() == b"before"
+                    handle.close()
+                raise
+
+        with monkeypatch.context() as patch:
+            patch.setattr(review.os, "replace", replace)
+            review._atomic_write(str(path), "after")
+    assert len(attempts) >= 2 and path.read_text(encoding="utf8") == "after"
+
+
 def test_prefix_and_eof():
     data = b"abc" * (1 << 20)
     stream = io.BytesIO(data)
