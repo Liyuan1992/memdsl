@@ -15,7 +15,7 @@
       "registryType": "mcpb",
       "identifier": "https://github.com/Liyuan1992/memdsl/releases/download/v0.11.0/memdsl-0.11.0.mcpb",
       "version": "0.11.0",
-      "fileSha256": "de4e2e0365be5436e38ba977bbe1120adef28c1bef8b6f7c44a15d9550fd3478",
+      "fileSha256": "8c11ccfccf9c5081f17557f6d83be0783a098e32c87ca4fe504abebe821189e0",
       "transport": {"type": "stdio"}
     }
   ]

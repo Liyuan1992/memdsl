@@ -1245,6 +1245,22 @@ append-only source, its access rules and the evidence journal.
    effects independently before marking a transaction settled. A digest
    checks bytes. It cannot confer permission or authenticate a writer.
 
+### Read-only MCP server
+
+`memdsl-mcp --read-only -w WORKSPACE` starts the same restricted server
+as the MCPB installer. The server registers nine read tools, source
+resources and no prompts. Proposal submission and queue listing are absent.
+The fixed scopes are `read:summary` and `read:search`. The command refuses
+conflicting scopes and client, staging or intent options. Authorize access
+to the whole workspace before exposing raw source resources.
+
+With the MCP extra installed, use
+`memdsl.mcp_server.build_read_only_server([path])` to construct the
+server and `inspect_read_only([path])` to inspect its diagnostics. Use
+`parallel_reads=True` only in a dedicated process where every thread has
+the same access rights. Existing `build_mcp_server` and default CLI
+registrations are unchanged.
+
 ### Source integrity and evidence grouping
 
 `memdsl.integrity.read_appends(path, consume, previous=cursor)` rechecks

@@ -28,6 +28,7 @@
         "src/server.py",
         "--workspace",
         "${user_config.workspace_directory}",
+        "--read-only",
         "--scopes",
         "read:summary,read:search"
       ]
@@ -42,9 +43,7 @@
     {"name": "memory_types", "description": "List registered memory types."},
     {"name": "memory_explain", "description": "Explain one memory declaration."},
     {"name": "memory_list", "description": "List memory declarations."},
-    {"name": "memory_lint", "description": "Read source diagnostics."},
-    {"name": "memory_propose", "description": "Proposal surface; disabled by this bundle's read-only scopes."},
-    {"name": "memory_review_list", "description": "Review queue surface; disabled by this bundle's read-only scopes."}
+    {"name": "memory_lint", "description": "Read source diagnostics."}
   ],
   "keywords": ["agent", "memory", "mcp", "review", "local-first"],
   "license": "MIT",

@@ -12,7 +12,8 @@
 - Expose exact claim groups, retired claims, projection coverage and a
   conservative literal filter for host-defined retrieval rules.
 - Add streaming integrity checks, verified wheel and reader assembly, and a
-  deterministic MCPB build. The installer requests the same read scopes.
+  deterministic MCPB build. A dedicated read-only server exposes nine tools
+  without prompts. The installer uses this mode with the same read scopes.
 
 ## 0.10.0 - 2026-12-13
 

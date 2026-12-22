@@ -22,7 +22,7 @@ from inspect import signature as _signature
 import json
 import os
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from memdsl.mcp_service import MemdslMCPService, TOOL_NAMES
 
@@ -65,6 +65,42 @@ class _TransportService(MemdslMCPService):
     _transport_owned = True
 
 
+READ_ONLY_TOOLS = (
+    "memory_catalog", "memory_map", "memory_query", "memory_trace", "memory_check",
+    "memory_types", "memory_explain", "memory_list", "memory_lint",
+)
+_READ_SCOPES = ("read:summary", "read:search")
+
+
+class _ReadOnlyTransport(_TransportService):
+    def __init__(self, workspace_paths):
+        if isinstance(workspace_paths, (str, bytes)):
+            raise ValueError("pass a sequence of workspace paths")
+        super().__init__(workspace_paths, scopes=_READ_SCOPES, client_name="reader")
+
+    @property
+    def tool_names(self):
+        return READ_ONLY_TOOLS
+
+
+def build_read_only_server(workspace_paths: Sequence[str], *, parallel_reads: bool = False):
+    """Build a dedicated MCP reader with a fixed tool and scope allowlist.
+
+    Keep parallel reads disabled for hosts with thread-specific file access.
+    A dedicated stdio process may opt in when all threads use one identity.
+    """
+    if type(parallel_reads) is not bool:
+        raise ValueError("parallel_reads must be a boolean")
+    service = _ReadOnlyTransport(workspace_paths)
+    service._parallel_source_reads = parallel_reads
+    return build_mcp_server(service=service)
+
+
+def inspect_read_only(workspace_paths: Sequence[str]) -> dict:
+    """Return metadata and diagnostics for the fixed read-only transport."""
+    return inspection_payload(_ReadOnlyTransport(workspace_paths))
+
+
 def build_mcp_server(service: Optional[MemdslMCPService] = None, **service_kwargs: Any):
     try:
         try:
@@ -78,11 +114,17 @@ def build_mcp_server(service: Optional[MemdslMCPService] = None, **service_kwarg
         ) from exc
 
     svc = service or _TransportService(**service_kwargs)
-    mcp = FastMCP(SERVER_NAME, instructions=SERVER_INSTRUCTIONS)
+    reader = isinstance(svc, _ReadOnlyTransport)
+    instructions = SERVER_INSTRUCTIONS
+    if reader:
+        instructions = instructions.partition(" memory_propose ")[0] + (
+            " Only source reads and checks are available. Proposal and review tools are disabled."
+        )
+    mcp = FastMCP(SERVER_NAME, instructions=instructions)
     # Older supported SDKs predate tool annotations. An injected service may
     # also override reads with host-defined side effects.
     read_options = {}
-    if type(svc) is _TransportService and "annotations" in _signature(mcp.tool).parameters:
+    if type(svc) in (_TransportService, _ReadOnlyTransport) and "annotations" in _signature(mcp.tool).parameters:
         from mcp.types import ToolAnnotations
         read_options["annotations"] = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 
@@ -114,6 +156,8 @@ def build_mcp_server(service: Optional[MemdslMCPService] = None, **service_kwarg
     def service_tool(method, *, positional=(), nullable=(), omit_false=(), read_only=False):
         """Bind the explicit wire signature to the independently overridable service."""
         def register(spec):
+            if reader and spec.__name__ not in READ_ONLY_TOOLS:
+                return spec
             signature = _signature(spec)
 
             @_wraps(spec)
@@ -227,6 +271,10 @@ def build_mcp_server(service: Optional[MemdslMCPService] = None, **service_kwarg
     def memory_lint() -> dict:
         """Lint the memory workspace and report diagnostics."""
 
+    if reader:
+        # Do not register queue operations or prompts, even temporarily.
+        return mcp
+
     @service_tool("propose", positional=('source',))
     def memory_propose(source: str, reason: str = "") -> dict:
         """Submit one declaration to governed review. Pending writes stay invisible; narrowly opted-in candidate assertions may be policy-approved only from host-verified evidence."""
@@ -305,6 +353,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         "-w", "--workspace", action="append", default=[],
         help=".mem file or directory (repeatable; default: MEMDSL_WORKSPACE)")
     parser.add_argument(
+        "--read-only", action="store_true",
+        help="serve only the nine source read tools, without review operations or prompts")
+    parser.add_argument(
         "--scopes", default="",
         help=("comma-separated scopes (default: read:summary,read:search,"
               "write:candidate; add write:auto explicitly for policy routing)"))
@@ -331,6 +382,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("no workspace given: pass --workspace or set MEMDSL_WORKSPACE",
               file=sys.stderr)
         return 2
+
+    if args.read_only:
+        if (args.intent_catalog or args.staging or args.client
+                or (args.scopes and sorted(args.scopes.split(",")) != sorted(_READ_SCOPES))):
+            print("read-only requires the fixed read scopes and no review or intent options",
+                  file=sys.stderr)
+            return 2
+        try:
+            if args.inspect:
+                payload = inspect_read_only(workspaces)
+                print(_json(payload))
+                return 0 if payload["ok"] else 1
+            server = build_read_only_server(workspaces, parallel_reads=os.name == "nt")
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        server.run(transport="stdio")
+        return 0
 
     try:
         intent_catalog = None

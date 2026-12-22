@@ -61,6 +61,53 @@ def server(workspace_dir):
     return build_mcp_server(service=MemdslMCPService([str(workspace_dir)]))
 
 
+def test_dedicated_reader_has_a_fixed_tool_set_and_no_prompts(workspace_dir, monkeypatch):
+    from memdsl.mcp_server import READ_ONLY_TOOLS, build_read_only_server, inspect_read_only
+    monkeypatch.setenv("MEMDSL_MCP_SCOPES", "all")
+    paths = [str(workspace_dir)]
+    reader = build_read_only_server(paths)
+    calls = {
+        "memory_catalog": {}, "memory_map": {}, "memory_types": {}, "memory_list": {},
+        "memory_query": {"query": "schedule a meeting"},
+        "memory_trace": {"anchors": ["boundary:schedule.no_meetings_before_10"]},
+        "memory_check": {"task": "schedule a meeting", "candidate": "Meeting at 09:30."},
+        "memory_explain": {"id": "boundary:schedule.no_meetings_before_10"},
+        "memory_lint": {},
+    }
+    def snapshot():
+        return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) if p.is_file() else None
+                for p in workspace_dir.rglob("*")}
+    before = snapshot()
+    assert set(calls) == set(READ_ONLY_TOOLS) == {t.name for t in asyncio.run(reader.list_tools())}
+    assert not asyncio.run(reader.list_prompts())
+    report = inspect_read_only(paths)
+    assert report["ok"] and set(report["tools"]) == set(calls) == set(report["status"]["tools"])
+    assert set(report["status"]["scopes"]) == {"read:summary", "read:search"}
+    assert report["status"]["write_auto_granted"] is False
+    for name, kwargs in calls.items():
+        asyncio.run(reader.call_tool(name, kwargs))
+    assert snapshot() == before
+    with pytest.raises(ValueError):
+        build_read_only_server(str(workspace_dir))
+    with pytest.raises(ValueError):
+        build_read_only_server(paths, parallel_reads=1)
+
+
+def test_reader_cli_rejects_review_options_and_scope_changes(workspace_dir, capsys, monkeypatch):
+    monkeypatch.setenv("MEMDSL_MCP_SCOPES", "write:auto")
+    base = ["--read-only", "--inspect", "-w", str(workspace_dir)]
+    for options in ([], ["--scopes", "read:summary,read:search"]):
+        assert main(base + options) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["ok"] and len(report["tools"]) == 9
+        assert report["status"]["write_auto_granted"] is False
+    for options in (["--intent-catalog", "missing"], ["--staging", "new"],
+                    ["--client", "demo"], ["--scopes", "read:summary"],
+                    ["--scopes", "read:summary,read:search,write:candidate"]):
+        assert main(base + options) == 2
+        assert "read-only" in capsys.readouterr().err
+
+
 def test_tools_registered(server):
     tools = asyncio.run(server.list_tools())
     names = {t.name for t in tools}

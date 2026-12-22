@@ -43,6 +43,8 @@ def test_registry_and_mcpb_metadata_are_consistent_and_read_only() -> None:
     args = manifest["server"]["mcp_config"]["args"]
     scopes = args[args.index("--scopes") + 1].split(",")
     assert scopes == ["read:summary", "read:search"]
+    from memdsl.mcp_server import READ_ONLY_TOOLS
+    assert "--read-only" in args and [t["name"] for t in manifest["tools"]] == list(READ_ONLY_TOOLS)
     assert all(not scope.startswith("write:") for scope in scopes)
     assert (ROOT / "mcpb" / "src" / "server.py").is_file()
 

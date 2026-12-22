@@ -164,6 +164,19 @@ async def review_session():
 async def main():
     await review_session()
     alex, enforced = sys.argv[1], sys.argv[2]
+    params = StdioServerParameters(
+        command=sys.executable, args=["-m", "memdsl.mcp_server", "--read-only", "-w", alex])
+    async with stdio_client(params) as (read, write):
+        async with ClientSession(read, write) as reader:
+            await reader.initialize()
+            tools = {tool.name for tool in (await reader.list_tools()).tools}
+            assert tools == {"memory_catalog", "memory_map", "memory_types", "memory_list",
+                             "memory_query", "memory_trace", "memory_check",
+                             "memory_explain", "memory_lint"}
+            assert not (await reader.list_prompts()).prompts
+            status = json.loads((await reader.read_resource("memdsl://status")).contents[0].text)
+            assert set(status["tools"]) == tools and not status["write_auto_granted"]
+            print("read_only_transport=ok")
     counts = [
         await session(alex),
         await session(alex, "read:summary"),

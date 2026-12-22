@@ -36,7 +36,9 @@ data loss requires a separate recovery decision.
 For a source release run `python scripts/release_checks.py mcpb --out release.mcpb`
 from a clean checkout. The builder checks the bundle digest in `server.json`
 before creating the output and refuses to overwrite an existing file.
-The MCP tool set, requested scopes and default approval path remain unchanged.
+The MCPB installer now uses `--read-only` and advertises nine tools. It
+omits the two disabled review operations and prompts. The requested scopes,
+general CLI defaults and default approval path remain unchanged.
 
 ## 0.9.2 to 0.10.0
 
