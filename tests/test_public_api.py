@@ -1,9 +1,9 @@
 import memdsl
 
 
-def test_v010_public_contract_preserves_v08_exports():
+def test_v011_public_contract_preserves_v08_exports():
     # The exact patch version is checked in test_release_candidate.py.
-    assert memdsl.__version__.startswith("0.10.")
+    assert memdsl.__version__.startswith("0.11.")
     for name in ("audit_workspace", "declaration_impact", "evaluate_retrieval"):
         assert name in memdsl.__all__
         assert callable(getattr(memdsl, name))

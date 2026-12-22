@@ -44,11 +44,13 @@ query/search trace, report diagnostics, public rebuildable `CompiledWorkspace`
 opt-in v2 read schemas. Map v1 remains supported throughout the 0.8 line and
 will not be reconsidered for removal before 1.0.
 
-The current release is `0.10.0` (tag `v0.10.0`). It adds scoped retrieval,
-impact inspection, workspace audits, offline evaluation and private draft
-branches. Manual approvals can be bound to a reviewed fingerprint. The MCPB
-installer starts with read-only scopes. Explicit Edges remain opt-in and
-experimental. See [upgrading](docs/UPGRADING.md) for validation changes.
+The current release is `0.11.0` (tag `v0.11.0`). Run
+`memdsl review verify WORKSPACE --json` to compare proposals with their
+audit history before resuming a queue. The command leaves every file intact.
+[Host integrations](docs/PUBLIC_API.md#review-and-recovery) can reuse
+indexes, immutable receipts, incremental checkpoints and projection coverage.
+Manual approval rules and the read-only MCPB scopes still apply. Explicit
+Edges remain opt-in and experimental. See [upgrading](docs/UPGRADING.md).
 
 The real-world rollout quality of `quarantine`/`strict`, dialect-candidate
 learning, and host-attested principal integration is still experimental and
@@ -752,9 +754,11 @@ exact `use`、通用 `dialect_mapping` capability、`ViewContext`/`ResolvedView`
 显式 opt-in 的 v2 read schemas。Map v1 在整个 0.8 line 继续保留，不早于 1.0
 才重新评估删除。
 
-当前版本为 `0.10.0`（`v0.10.0`）。本版增加范围检索、影响分析、工作区审计、
-离线评估和私有草稿分支。人工审批可以绑定核对过的指纹。MCPB 安装包默认只读，
-显式 Edge 仍需主动启用，处于实验阶段。字段校验变化见[升级说明](docs/UPGRADING.md)。
+当前版本为 `0.11.0`（`v0.11.0`）。恢复审核前，可运行
+`memdsl review verify WORKSPACE --json`，逐项核对提案和审计记录，原件保持不变。
+[接入程序](docs/PUBLIC_API.md#review-and-recovery)可复用索引、不可覆盖的回执、
+增量断点和检索覆盖检查。人工审批规则保持不变，MCPB 安装包仍默认只读。
+显式 Edge 仍需主动启用，处于实验阶段。详见[升级说明](docs/UPGRADING.md)。
 
 `quarantine`/`strict` 的真实 rollout 质量、dialect candidate 学习闭环和宿主证明
 principal 的集成仍是 experimental/opt-in；但 authorization-before-aggregation、

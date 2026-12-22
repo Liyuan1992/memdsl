@@ -84,8 +84,12 @@ async def session(workspace, scopes="", enforced=False):
                 assert getattr(
                     query, "isError", getattr(query, "is_error", False)
                 ) is True
+                blocked = await client.call_tool(
+                    "memory_explain", {"id": "boundary:privacy.no_family_in_public"})
+                assert getattr(blocked, "isError", getattr(blocked, "is_error", False))
                 return len(names)
-            assert payload(query)["evidence_pack"]["must"]
+            assert "boundary:privacy.no_family_in_public" in json.dumps(
+                payload(query)["evidence_pack"]["must"])
             catalog = payload(await client.call_tool(
                 "memory_catalog", {"limit": 1, "max_bytes": 4096}
             ))
@@ -98,7 +102,67 @@ async def session(workspace, scopes="", enforced=False):
             return len(names)
 
 
+async def review_session():
+    import os
+    import subprocess
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    def review(action, *options, code=0):
+        result = subprocess.run(
+            [sys.executable, "-m", "memdsl.cli", "review", action, str(root), *options],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == code, (action, result.stdout, result.stderr)
+        return result.stdout
+
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        source = root / "garden.mem"
+        source.write_bytes(b'fact garden { claim: "blue lilac" evidence { source: fiction quote: "a" } }\n')
+        params = StdioServerParameters(command=sys.executable,
+                                       args=["-m", "memdsl.mcp_server", "-w", str(root)])
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as client:
+                await client.initialize()
+                text = (await client.read_resource("memdsl://file/0")).contents[0].text
+                assert "blue lilac" in text
+                info = source.stat()
+                source.write_bytes(source.read_bytes().replace(b"blue", b"pink"))
+                os.utime(source, ns=(info.st_atime_ns, info.st_mtime_ns))
+                detail = payload(await client.call_tool("memory_explain", {"id": "fact:garden"}))
+                assert "pink lilac" in json.dumps(detail)
+                claim = 'fact orchid { claim: "orchid blooms in spring" '
+                invalid = payload(await client.call_tool("memory_propose", {"source": claim + "}"}))
+                assert invalid["status"] == "invalid" and "missing_evidence" in json.dumps(invalid)
+                good = claim + 'evidence { source: fiction quote: "spring" } }'
+                proposed = payload(await client.call_tool("memory_propose", {"source": good}))
+                assert proposed["status"] == "pending_review"
+                key = proposed["proposal_id"]
+
+                async def visible():
+                    result = payload(await client.call_tool("memory_query", {"query": "orchid"}))
+                    return "fact:orchid" in json.dumps(result["evidence_pack"])
+
+                assert not await visible()
+                assert key in review("list", "--json")
+                checked = json.loads(review("show", key, "--json"))
+                assert checked["source"].strip() == good
+                review("approve", key, "--expected-fingerprint", checked["review_fingerprint"])
+                audit = root / ".memdsl" / "audit.log"
+                data = audit.read_bytes()
+                assert [json.loads(row)["action"] for row in data.splitlines()] == [
+                    "propose", "route", "approve"]
+                review("approve", key, code=1)
+                assert data == audit.read_bytes() and await visible()
+                report = json.loads(review("verify", "--workers", "2", "--json"))
+                assert report["decisions"] == 1 and report["pending"] == 0
+                assert report["audit_entries"] == 3
+                print("review_and_reload=ok")
+
+
 async def main():
+    await review_session()
     alex, enforced = sys.argv[1], sys.argv[2]
     counts = [
         await session(alex),

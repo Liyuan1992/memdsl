@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.11.0 - 2026-12-22
+
+- Add `memdsl review verify` for read-only proposal and audit reconciliation.
+  Report timestamp differences separately. Preserve Unicode line separators
+  inside declaration text and reject ambiguous terminal decisions.
+- Add optional in-memory audit and proposal indexes, recovery bindings,
+  immutable JSON receipts, checked ledger offsets and commit validation.
+- Expose exact claim groups, retired claims, projection coverage and a
+  conservative literal filter for host-defined retrieval rules.
+- Add streaming integrity checks, verified wheel and reader assembly, and a
+  deterministic MCPB build. The installer requests the same read scopes.
+
 ## 0.10.0 - 2026-12-13
 
 - Add private draft branches with three-way merge, explicit conflict resolution,

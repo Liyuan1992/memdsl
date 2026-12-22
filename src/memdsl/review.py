@@ -25,6 +25,7 @@ import copy
 import errno
 import hashlib
 import json
+import math
 import os
 import tempfile
 import time
@@ -159,11 +160,23 @@ def staging_dir_for(workspace_paths: Sequence[str], staging: Optional[str] = Non
 class ReviewStore:
     """File-backed proposal queue with an append-only audit log."""
 
-    def __init__(self, staging_dir: str) -> None:
+    def __init__(self, staging_dir: str, *, indexed: bool = False,
+                 validate_audit_line: Optional[Callable[[bytes], None]] = None) -> None:
+        """Opt in to a locally verified audit index for repeated decisions.
+
+        The optional additional line validator runs only on new audit lines.
+        It may reject but never relax native validation. Approval policy,
+        recovery logic and locking are shared by both modes.
+        """
         self.staging_dir = os.path.abspath(staging_dir)
         self.proposals_dir = os.path.join(self.staging_dir, "proposals")
         self.audit_path = os.path.join(self.staging_dir, "audit.log")
         self.lock_path = os.path.join(self.staging_dir, "review.lock")
+        self._audit_index = None
+        self._inventory = None
+        if indexed or validate_audit_line is not None:
+            from memdsl.review_index import AuditIndex
+            self._audit_index = AuditIndex(self.audit_path, validate_line=validate_audit_line)
 
     def _validate_automatic_target(
         self, target_path: str, workspace_paths: Sequence[str] = (),
@@ -534,6 +547,8 @@ class ReviewStore:
             source=_proposal_source(source),
             path="",
         )
+        if self._audit_index is not None:
+            self._audit_index.refresh()
         os.makedirs(self.proposals_dir, exist_ok=True)
         proposal.path = os.path.join(
             self.proposals_dir, proposal.id + PROPOSAL_SUFFIX)
@@ -800,7 +815,16 @@ class ReviewStore:
             payload["approval_error"] = copy.deepcopy(dict(approval))
         return payload
 
-    def list(self, status: str = "pending") -> List[Proposal]:
+    def list(self, status: str = "pending", *, strict: bool = False,
+             workers: int = 1) -> List[Proposal]:
+        """Use strict=True for a complete scan of canonical proposal files."""
+        if strict:
+            if self._inventory is None:
+                from memdsl.review_index import ProposalInventory
+                self._inventory = ProposalInventory()
+            return self._inventory.read(self, status, workers=workers)
+        if workers != 1:
+            raise ValueError("parallel scans require strict=True")
         if not os.path.isdir(self.proposals_dir):
             return []
         out: List[Proposal] = []
@@ -819,7 +843,12 @@ class ReviewStore:
         ref = str(proposal_id or "").strip()
         if not ref:
             return None
+        if ref in (".", "..") or any(c in ref for c in "/\\:\0"):
+            return None
         path = os.path.join(self.proposals_dir, ref + PROPOSAL_SUFFIX)
+        if self._audit_index is not None and os.path.lexists(path):
+            from memdsl.review_index import _load_named
+            return _load_named(path)
         if os.path.isfile(path):
             return _read_proposal(path)
         return None
@@ -1164,25 +1193,34 @@ class ReviewStore:
     def _audit_once(
         self, action: str, proposal_id: str, strict: bool, /, **details,
     ) -> dict:
-        for entry in self._audit_entries(strict=strict):
-            if entry.get("action") == action and entry.get("proposal_id") == proposal_id:
+        if self._audit_index is not None:
+            index = self._audit_index.refresh()
+            if action in ("approve", "reject"):
+                prior = index.decision(proposal_id)
+                if prior and prior["action"] != action:
+                    raise AuditLogError("conflicting review decision")
+                if not index.first("propose", proposal_id):
+                    raise AuditLogError("decision without a proposal")
+            entry = index.first(action, proposal_id)
+            if entry is not None:
                 return entry
+        else:
+            for entry in self._audit_entries(strict=strict):
+                if entry.get("action") == action and entry.get("proposal_id") == proposal_id:
+                    return entry
         return self._audit(action, proposal_id, **details)
 
     def _audit_entries(self, *, strict: bool = False) -> List[dict]:
-        if not os.path.isfile(self.audit_path):
+        if not os.path.lexists(self.audit_path):
             return []
         entries = []
         try:
             with open(self.audit_path, "r", encoding="utf-8") as handle:
                 for line_number, line in enumerate(handle, start=1):
                     try:
-                        entry = json.loads(
-                            line,
-                            object_pairs_hook=_strict_audit_object,
-                            parse_constant=_reject_audit_constant,
-                        )
-                        _validate_audit_entry(entry)
+                        if strict and not line.endswith("\n"):
+                            raise ValueError("partial audit line")
+                        entry = _decode_audit_entry(line)
                         entries.append(entry)
                     except (json.JSONDecodeError, ValueError) as exc:
                         if strict:
@@ -1205,10 +1243,23 @@ class ReviewStore:
         return len(_automatic_route_reservation_ids(self._audit_entries(strict=True), day))
 
     def _decision(self, proposal_id: str) -> Optional[dict]:
-        for entry in reversed(self._audit_entries(strict=True)):
-            if entry.get("proposal_id") == proposal_id and entry.get("action") in ("approve", "reject"):
-                return entry
-        return None
+        if self._audit_index is not None:
+            index = self._audit_index.refresh()
+            if not index.first("propose", proposal_id):
+                raise AuditLogError("missing proposal event")
+            return index.decision(proposal_id)
+        entries = [entry for entry in self._audit_entries(strict=True)
+                   if entry.get("proposal_id") == proposal_id
+                   and entry.get("action") in ("approve", "reject")]
+        if len(entries) > 1:
+            raise AuditLogError("duplicate or conflicting decision")
+        return entries[0] if entries else None
+
+    def audited_decisions(self) -> dict:
+        """Return a defensive copy of all unique terminal decisions."""
+        from memdsl.review_index import AuditIndex
+        index = self._audit_index or AuditIndex(self.audit_path)
+        return index.refresh().decisions()
 
 
 # ---- proposal file format ----
@@ -1256,6 +1307,10 @@ def _read_proposal(path: str) -> Optional[Proposal]:
             text = handle.read()
     except OSError:
         return None
+    return _parse_proposal_text(text, path, strict=False)
+
+
+def _parse_proposal_text(text: str, path: str, *, strict: bool) -> Optional[Proposal]:
     # Unicode line separators inside quoted claims are literal DSL data.
     lines = iter(text.split("\n"))
     meta = {}
@@ -1264,17 +1319,28 @@ def _read_proposal(path: str) -> Optional[Proposal]:
             break
         if line.startswith("# ") and ": " in line:
             key, _, value = line[2:].partition(": ")
+            if strict and key.strip() in meta:
+                raise ValueError("duplicate proposal header")
             meta[key.strip()] = value.strip()
     else:
         return None
     if "id" not in meta:
         return None
-    return Proposal(
+    pending = None
+    if "pending_approval" in meta:
+        pending = _strict_json(meta["pending_approval"]) if strict else json.loads(meta["pending_approval"])
+        if strict and not isinstance(pending, dict):
+            raise ValueError("invalid pending approval")
+    proposal = Proposal(
         id=meta["id"], status=meta.get("status", "pending"), created_at=meta.get("created_at", ""),
         source="\n".join(lines).strip() + "\n", path=path,
-        _pending_approval=json.loads(meta["pending_approval"]) if "pending_approval" in meta else None,
+        _pending_approval=pending,
         **{name: meta.get(name, "") for name in _PROPOSAL_DETAILS},
     )
+    if strict and (not proposal.id or not proposal.created_at or not proposal.source.strip()
+                   or proposal.status not in PROPOSAL_STATUSES or _proposal_text(proposal) != text):
+        raise ValueError("non-canonical proposal")
+    return proposal
 
 
 def _proposal_source(source: str) -> str:
@@ -1377,13 +1443,13 @@ def _validation_result(item, diagnostics):
         not errors, errors=errors, warnings=warnings, declaration_id=item.id, declaration=item)
 
 
-def _declaration_id(source: str, *, unparseable: str = "") -> str:
+def _declaration_id(source: str, *, unparseable: str = "", single: bool = False) -> str:
     try:
         doc = parse_text(source, file=PROPOSAL_FILE_MARKER)
     except ParseError:
         return unparseable
     items = _document_items(doc)
-    if not items:
+    if not items or (single and len(items) != 1):
         return ""
     item = items[0]
     _, _, canonical_kind = _source_form(item.kind)
@@ -1569,6 +1635,24 @@ def _validated_audit_extra(
     except (TypeError, ValueError) as exc:
         raise ValueError(f"audit metadata must be JSON-serializable: {exc}") from exc
     return json.loads(encoded)
+
+
+def _finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("non-finite number")
+    return number
+
+
+def _strict_json(text):
+    return json.loads(text, object_pairs_hook=_strict_audit_object,
+                      parse_constant=_reject_audit_constant, parse_float=_finite_float)
+
+
+def _decode_audit_entry(line):
+    entry = _strict_json(line)
+    _validate_audit_entry(entry)
+    return entry
 
 
 def _strict_audit_object(pairs) -> dict:

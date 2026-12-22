@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import io
+import json
 import os
 import re
 import subprocess
@@ -560,6 +562,41 @@ def check_artifacts(repo_root: Path, dist_dir: Path, expected: str) -> None:
     print("artifact_privacy=ok")
 
 
+MCPB_MEMBERS = ("manifest.json", "pyproject.toml", "src/server.py")
+
+
+def mcpb_bytes(repo_root: Path) -> bytes:
+    """Reproduce the read-only installer from a fixed, portable file set."""
+    root = repo_root / "mcpb"
+    if root.is_symlink() or (root / "src").is_symlink():
+        raise ValueError("installer directories must be local")
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, mode="w", compression=zipfile.ZIP_STORED) as archive:
+        for name in MCPB_MEMBERS:
+            path = root / name
+            if path.is_symlink() or not path.is_file() or path.resolve() != root.resolve() / name:
+                raise ValueError(f"missing or linked installer file {name}")
+            info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            data = path.read_bytes()
+            if b"\r" in data:
+                raise ValueError(f"noncanonical line endings in {name}")
+            archive.writestr(info, data)
+    return buffer.getvalue()
+
+
+def build_mcpb(repo_root: Path, out: Path) -> None:
+    data = mcpb_bytes(repo_root)
+    recorded = json.loads((repo_root / "server.json").read_text(encoding="utf8"))
+    checksum = hashlib.sha256(data).hexdigest()
+    if recorded["packages"][0]["fileSha256"] != checksum:
+        raise SystemExit(f"MCPB checksum mismatch, built {checksum}")
+    with out.open("xb") as f:
+        f.write(data)
+    print(f"mcpb_sha256={checksum}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
@@ -577,6 +614,8 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("build-toolchain")
 
     subparsers.add_parser("release-docs")
+    bundle = subparsers.add_parser("mcpb")
+    bundle.add_argument("--out", type=Path, required=True)
 
     artifacts = subparsers.add_parser("artifacts")
     artifacts.add_argument("--dist", type=Path, default=Path("dist"))
@@ -599,6 +638,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         check_build_toolchain(repo_root)
     elif args.command == "release-docs":
         check_release_docs(repo_root)
+    elif args.command == "mcpb":
+        build_mcpb(repo_root, args.out)
     elif args.command == "artifacts":
         dist_dir = args.dist
         if not dist_dir.is_absolute():

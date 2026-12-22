@@ -359,6 +359,8 @@ def main(argv: List[str] = None) -> int:
 
     rsub = subgroup(sub, "review", "governed review queue and policy routing", "action")
 
+    r_verify = command(rsub, "verify", "check proposal and audit consistency without writing", staged)
+    r_verify.add_argument("--workers", type=int, default=1, help="parallel proposal readers (1-32)")
     r_list = command(rsub, "list", "list proposals", staged)
     r_list.add_argument("--status", default="pending",
                         choices=["pending", "approved", "rejected", "all"])
@@ -406,7 +408,7 @@ def main(argv: List[str] = None) -> int:
                               help="JSONL compliance case file")
 
     for reader in (p_lint, p_audit, p_map, p_query, p_explain, p_types, r_list, r_show, e_retrieval,
-                   rp_show, r_digest, r_stats, r_audit, e_compliance):
+                   rp_show, r_digest, r_stats, r_audit, r_verify, e_compliance):
         json_option(reader)
 
     args = parser.parse_args(argv)
@@ -784,6 +786,26 @@ def _navigation_page(args, source) -> tuple:
 
 def _review(args: argparse.Namespace) -> int:
     store = ReviewStore(staging_dir_for(args.paths, args.staging))
+
+    if args.action == "verify":
+        from dataclasses import asdict
+        from memdsl.review_index import verify_review
+        try:
+            report = verify_review(store, workers=args.workers)
+        except (ValueError, OSError) as exc:
+            return _request_error(args, "review_invalid", type(exc).__name__,
+                                  f"review verification failed: {exc}")
+        if not report.proposals:
+            return _request_error(args, "no_history", "no proposals",
+                                  "no proposal history to verify")
+        if args.json:
+            print(_json_text(dict(schema_version="memdsl.review.verify.v1",
+                                  ok=True, status="consistent", **asdict(report))))
+        else:
+            print("review membership and decisions consistent")
+            for name, value in asdict(report).items():
+                print(f"{name}  {value}")
+        return 0
 
     if args.action == "policy":
         policy_path = os.path.join(store.staging_dir, POLICY_FILENAME)

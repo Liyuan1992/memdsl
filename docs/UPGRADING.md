@@ -1,4 +1,42 @@
-# Upgrading to memdsl 0.10.0
+# Upgrading to memdsl 0.11.0
+
+## 0.10.0 to 0.11.0
+
+There is no workspace, proposal, policy or audit migration. Back up the
+workspace, staging tree and any external receipts together. Restore that
+copy to a separate directory and compare the following results with your
+existing reader. Keep the original writer running until those checks pass.
+
+```sh
+memdsl lint WORKSPACE
+memdsl review verify WORKSPACE --json
+```
+
+An empty history returns `no_history` with a nonzero exit. Missing events,
+partial lines and inconsistent decisions require investigation. Compare
+with independent source records before intervening. Earlier writers could
+stamp a proposal and its event in separate clock reads. The report preserves
+and counts those differences. Its success covers membership and decision
+metadata only. Verify approved content, permission and current source views
+separately.
+
+Legacy `ReviewStore.create` retains tolerant staging on the default path.
+Use `ReviewStore(..., indexed=True)` for strict append checks and
+`list(strict=True)` for checked file reads. Duplicate decisions and
+incomplete audit lines can now block strict operations. Recreate in-memory
+indexes after an intentional restore. See [review and recovery](PUBLIC_API.md#review-and-recovery).
+
+To switch writers, wait for the current transaction to finish, stop the
+old writer cooperatively, verify the new package against the same snapshot
+and start only one writer. Check the read path and the first normal commit.
+On failure restore the previous executable with the current data retained.
+Do not repeat a submission with an unknown outcome. A rollback involving
+data loss requires a separate recovery decision.
+
+For a source release run `python scripts/release_checks.py mcpb --out release.mcpb`
+from a clean checkout. The builder checks the bundle digest in `server.json`
+before creating the output and refuses to overwrite an existing file.
+The MCP tool set, requested scopes and default approval path remain unchanged.
 
 ## 0.9.2 to 0.10.0
 

@@ -1,7 +1,10 @@
-"""0.10.0 release metadata and inherited release-gate assertions."""
+"""0.11.0 release metadata and inherited release-gate assertions."""
 
 from pathlib import Path
+import hashlib
 import importlib.util
+import io
+import zipfile
 import json
 import re
 import subprocess
@@ -11,8 +14,8 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = "0.10.0"
-EXPECTED_RELEASE_DATE = "2026-12-13"
+EXPECTED_VERSION = "0.11.0"
+EXPECTED_RELEASE_DATE = "2026-12-22"
 PUBLISHED_RECEIPT_VERSION = "0.9.0"
 EXPECTED_HATCHLING = "1.31.0"
 PY39_HATCHLING = "1.27.0"
@@ -42,6 +45,25 @@ def test_registry_and_mcpb_metadata_are_consistent_and_read_only() -> None:
     assert scopes == ["read:summary", "read:search"]
     assert all(not scope.startswith("write:") for scope in scopes)
     assert (ROOT / "mcpb" / "src" / "server.py").is_file()
+
+
+def test_portable_installer_is_exact_reproducible_and_pinned(tmp_path) -> None:
+    script = ROOT / "scripts" / "release_checks.py"
+    spec = importlib.util.spec_from_file_location("release_bundle", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    destination = tmp_path / "release.mcpb"
+    module.build_mcpb(ROOT, destination)
+    data = destination.read_bytes()
+    assert module.mcpb_bytes(ROOT) == data
+    metadata = json.loads((ROOT / "server.json").read_text(encoding="utf8"))
+    assert hashlib.sha256(data).hexdigest() == metadata["packages"][0]["fileSha256"]
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        assert archive.namelist() == ["manifest.json", "pyproject.toml", "src/server.py"]
+        for name in archive.namelist():
+            assert archive.read(name) == (ROOT / "mcpb" / name).read_bytes()
+    with pytest.raises(FileExistsError):
+        module.build_mcpb(ROOT, destination)
 
 
 def test_release_version_is_consistent_across_runtime_and_project_metadata() -> None:

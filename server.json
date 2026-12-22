@@ -8,14 +8,14 @@
     "source": "github",
     "id": "1289127532"
   },
-  "version": "0.10.0",
+  "version": "0.11.0",
   "websiteUrl": "https://github.com/Liyuan1992/memdsl",
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/Liyuan1992/memdsl/releases/download/v0.10.0/memdsl-0.10.0.mcpb",
-      "version": "0.10.0",
-      "fileSha256": "f1728d62cd9dd20384b0722e6ffcf7d192ae7f001bb2ccd4effacc640c23bfcf",
+      "identifier": "https://github.com/Liyuan1992/memdsl/releases/download/v0.11.0/memdsl-0.11.0.mcpb",
+      "version": "0.11.0",
+      "fileSha256": "de4e2e0365be5436e38ba977bbe1120adef28c1bef8b6f7c44a15d9550fd3478",
       "transport": {"type": "stdio"}
     }
   ]

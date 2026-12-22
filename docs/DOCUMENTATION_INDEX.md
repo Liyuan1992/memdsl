@@ -12,7 +12,8 @@ release boundaries, and reproducibility material shipped with memdsl.
 | memdsl `0.9.0` | Shipped software release | stable 0.8 contracts plus the opt-in workspace-v3 explicit Edge experiment; tag `v0.9.0` |
 | memdsl `0.9.1` | Shipped software release | additive patch: CLI `--json` for lint and the review queue, Python 3.13 coverage; no contract change; tag `v0.9.1` |
 | memdsl `0.9.2` | Shipped software release | official MCP Registry metadata and UV MCPB installer; no runtime contract change; tag `v0.9.2` |
-| memdsl `0.10.0` | Current software release | Scoped reads, audits, retrieval evaluation, draft branches and review fingerprints. Tag `v0.10.0` |
+| memdsl `0.10.0` | Shipped software release | Scoped reads, audits, retrieval evaluation, draft branches and review fingerprints. Tag `v0.10.0` |
+| memdsl `0.11.0` | Current software release | [Review and recovery](PUBLIC_API.md#review-and-recovery), projection coverage and reproducible installers. Tag `v0.11.0` |
 
 `CITATION.cff` cites the shipped memdsl software. The stable 0.8 compatibility
 line was not released separately.

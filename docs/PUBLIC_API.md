@@ -1,8 +1,9 @@
 # memdsl Public Python API
 
-Release baseline: memdsl `0.10.0`, 2026-12-13. This release adds scoped
-reads, audit and evaluation surfaces, fingerprint-bound manual review and
-private drafts. The opt-in Edge extension remains experimental.
+Release baseline is memdsl `0.11.0`, 2026-12-22. This release adds optional
+review indexes, consistency checks and helpers for recovering an interrupted
+import. Scoped reads, private drafts and fingerprint-bound manual review
+remain available. The opt-in Edge extension remains experimental.
 
 Stable 0.8 contracts include Source authority and review-gated writes,
 `CompiledWorkspace` / `compile_workspace`, the v1 compatibility/authority
@@ -1170,3 +1171,117 @@ Authority limitation: these APIs do not create a non-bypassable authorization
 proof. Source remains authoritative, review/audit is not compiled into a grant
 ledger, and direct filesystem writes can bypass the workflow. See
 [DESIGN_explicit_edges_phase6.md](DESIGN_explicit_edges_phase6.md).
+
+## Review and recovery
+
+`memdsl review verify WORKSPACE --workers 4 --json` performs a read-only
+inventory and returns `memdsl.review.verify.v1` on success. Use
+`--staging DIRECTORY` when the review store is separate. The reports count
+proposals, pending proposals, terminal decisions, audit entries and timestamp
+differences. A nonzero exit means the check found no history or could not
+complete. A changing store can require retrying on a stable snapshot.
+There is no automatic repair, queue replay or approval.
+
+```python
+from pathlib import Path
+from memdsl import ReviewStore
+from memdsl.review_index import AuditIndex, ProposalInventory, verify_review
+
+queue = ReviewStore(str(Path("sample") / ".memdsl"), indexed=True)
+counts = verify_review(queue, workers=2)
+if counts.proposals:
+    pending = ProposalInventory().read(queue, workers=2)
+    events = AuditIndex(queue.audit_path, require_existing=True).refresh()
+    assert all(events.decision(row.id) is None for row in pending)
+```
+
+Run the example against a stationary copy. `verify_review` cross-checks
+proposal and declaration identifiers, decision status, client and reason
+fields and merge
+destinations with the audit. It does not prove authorship or validate a
+declaration against an independent source. Check evidence and access policy
+before presenting content or accepting a proposal. Keep existing file and
+transaction locks when integrating with a writer.
+
+- `ReviewStore(..., indexed=True, validate_audit_line=callback)` enables a
+  reusable append index. An optional callback receives a raw line and can raise
+  `ValueError` to enforce additional constraints. `audited_decisions()`
+  returns a detached decision mapping. Existing policy checks still apply.
+- `AuditIndex.refresh()` rehashes the historical prefix and decodes new lines.
+  Replacements, truncations, duplicate proposals, missing proposal events
+  for decisions and ambiguous decisions fail closed. Refresh after any write.
+  `first`, `decision` and `decisions` read the last valid snapshot. A failed
+  refresh blocks lookups until another refresh succeeds.
+- `ProposalInventory.read(store, status="pending", workers=1)` rereads every
+  proposal. It reuses only verified closed entries during pending scans.
+  `store.list(strict=True, workers=2)` exposes the same checked file reader.
+  Use 1 to 32 workers. Call `verify_review` to also compare audit membership.
+- `verify_pending(store, bindings)` checks a nonempty group of
+  `PendingBinding` objects against pending files, client, declaration ID
+  and audit history. Supply the expected path and text from an independent
+  journal. Hold the surrounding transaction lock throughout recovery.
+
+### Incremental intake
+
+`memdsl.checkpoint` provides local primitives for a host that owns an
+append-only source, its access rules and the evidence journal.
+
+1. Open `CheckpointStore(path, version="sample-v1")` and call
+   `load(source, ledger_id="sample")`. Save the returned revision for
+   compare-and-swap. An existing checkpoint requires its marker and exact
+   prefix hash. If both files disappear, only an external inventory or
+   backup can distinguish loss from first use.
+2. Recheck deferred addresses with `verify_addresses`. Validate record and
+   source membership using `verify_links`. Use `write_receipt(path, value)`
+   on a filesystem with hard links to publish one canonical JSON object.
+   Retain its digest independently for `read_receipt(path, expected)`.
+3. Call `save(state, expected=prior.revision if prior else None)` only after
+   durable output or explicit deferral. Set `version`, `ledger_id`, byte
+   `size` and `verified_sha256` from the verified prefix. Include deferred
+   evidence in the same state. Serialize unrelated stores at the host level.
+4. For multi-store commits, persist `commit_intent` before applying changes.
+   `verify_commit(record, revision=observed, recover=True)` requires a
+   recoverable transition to the exact expected revision. Verify all side
+   effects independently before marking a transaction settled. A digest
+   checks bytes. It cannot confer permission or authenticate a writer.
+
+### Source integrity and evidence grouping
+
+`memdsl.integrity.read_appends(path, consume, previous=cursor)` rechecks
+the saved prefix and passes each complete new binary line to
+`consume(number, raw)`. Stage effects in a disposable copy. Publish them
+and the returned cursor together only after the final check succeeds.
+`read_inputs(mapping, read, workers=3)` runs independent readers with a copy
+of caller context and waits for submitted tasks before returning.
+
+`memdsl.evidence.branch_membership(parents, current)` checks every parent
+chain and returns the selected ancestry. Keep references to alternate
+branches so a later revision can still be traced.
+
+Hosts can pass an already authorized partition to
+`memdsl.evidence.group_by_source` or `plan_batches`. Supply an opaque
+identity for the complete evidence, keep disputed or restricted cases in
+separate calls, and provide local measurements of the real serialization.
+Use `EvidenceKey` and `Measurements` with `plan_batches` to keep co-visible
+context neighbors together. Both functions return positions only and can
+decline to rearrange a partition. Preserve input order when applying
+results and revalidate source, permission and all limits before delivery.
+
+### Retrieval and distribution helpers
+
+- `memdsl.authority.claim_index` groups claims with caller-supplied
+  normalization. Check `retired` even when `matches` contains a live claim.
+  `projection_coverage(workspace, projected, invalid=...)` compares keys
+  with searchable declarations. The host must check projected content.
+- `memdsl.lexical.LiteralIndex.prepare` accepts normalized literals.
+  `candidate(text, normalize, requirements)` can rule out a match. Always
+  verify a candidate using the complete rule. Rebuild process-local masks
+  after restart and use a stable, deterministic normalizer.
+- `memdsl.integrity` exposes `file_revision`, `hash_prefix`, `matches_parts`,
+  `write_utf8` and `tree_digest`. Use length framing for new digests.
+  The optional `nul` mode supports comparison with earlier text inventories.
+- `memdsl.distribution.verified_wheel` requires an independent version and
+  SHA-256 pin for a MemDSL wheel. Use `reader_bytes` for the portable reader,
+  `source_id` for an independent module map and `verify_installation` for
+  the installed writer and reader. Review the bootstrap verifier separately
+  before loading code. These offline helpers never fetch or install packages.

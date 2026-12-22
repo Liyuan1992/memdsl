@@ -2,7 +2,7 @@
   "manifest_version": "0.4",
   "name": "memdsl",
   "display_name": "memdsl",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Review-gated, declarative long-term memory for AI agents.",
   "long_description": "memdsl keeps durable agent memory as readable source declarations. The MCP server exposes bounded catalog, query, trace, explanation, and lint surfaces while this bundle starts with read-only scopes.",
   "author": {
